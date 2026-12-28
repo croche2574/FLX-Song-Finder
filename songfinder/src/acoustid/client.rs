@@ -90,6 +90,23 @@ pub fn lookup(
         })
         .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
+    // Diagnostic: surface what AcoustID actually returned. The outcome enum
+    // discards the score on NoMatch, but the best score is exactly what we
+    // need to tune min_score against this device's quiet-mic fingerprints.
+    match &best {
+        Some((score, _, _)) => log::info!(
+            "acoustid: {} result(s), best score {:.3} (min_score {:.2})",
+            parsed.results.len(),
+            score,
+            min_score
+        ),
+        None => log::info!(
+            "acoustid: {} result(s), none carried a recording (min_score {:.2})",
+            parsed.results.len(),
+            min_score
+        ),
+    }
+
     match best {
         Some((score, res, rec)) if score >= min_score => LookupOutcome::Matched(
             MatchedTrack {

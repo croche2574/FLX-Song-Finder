@@ -327,6 +327,13 @@ pub fn spawn_lookup_worker(
                 min_score,
             ) {
                 client::LookupOutcome::Matched(m) => {
+                    log::info!(
+                        "lookup MATCHED: {:?} — {:?} (score {:.3}, {}s clip)",
+                        m.title,
+                        m.artist,
+                        m.score,
+                        pending.duration
+                    );
                     let track = store::NewIdentified {
                         title: m.title,
                         artist: m.artist,
@@ -348,6 +355,12 @@ pub fn spawn_lookup_worker(
                     }
                 }
                 client::LookupOutcome::NoMatch => {
+                    log::info!(
+                        "lookup NoMatch (fp={}, {}s clip, min_score={:.2})",
+                        pending.fp_key,
+                        pending.duration,
+                        min_score
+                    );
                     store.finish_pending(pending.id, false);
                     sink.emit(EngineEvent::Note(
                         "No confident match (below min-score or not in database).".into(),
