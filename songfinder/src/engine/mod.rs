@@ -361,7 +361,11 @@ pub fn spawn_lookup_worker(
                         pending.duration,
                         min_score
                     );
-                    store.finish_pending(pending.id, false);
+                    // NoMatch is DEFINITIVE — the fingerprint matches nothing
+                    // (or nothing above min_score). Retrying the same
+                    // fingerprint returns the same answer, so delete it
+                    // instead of keeping it for retry (was wasting 4x lookups).
+                    store.finish_pending(pending.id, true);
                     sink.emit(EngineEvent::Note(
                         "No confident match (below min-score or not in database).".into(),
                     ));

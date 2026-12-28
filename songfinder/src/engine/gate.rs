@@ -443,6 +443,14 @@ impl Gate {
         if let Some(prev) = self.chroma_prev {
             if self.state == State::Tracking {
                 let sim: f32 = prev.iter().zip(vec.iter()).map(|(a, b)| a * b).sum();
+                // Diagnostic: real chroma-similarity values so the song-change
+                // threshold (sim<0.5) can be tuned against on-device data
+                // instead of guesswork — it is misfiring ~every 10s on
+                // continuous music.
+                log::info!(
+                    "gate: chroma sim={sim:.3} change_run={:.1}s",
+                    self.change_run
+                );
                 if sim < 0.5 {
                     self.change_run += self.cfg.chroma_window_secs;
                 } else {
