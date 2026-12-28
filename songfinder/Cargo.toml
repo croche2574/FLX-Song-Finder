@@ -14,14 +14,14 @@ license = "MIT"
 gtk4 = "0.11"
 libadwaita = { version = "0.9", features = ["v1_6"] }
 
-# Audio capture: PulseAudio simple API (libpulse-simple) via hand-rolled
-# FFI (src/engine/capture.rs). On Droidian/Halium (FuriOS) the mic is the
+# Audio capture: a `parec` subprocess (src/engine/capture.rs) reading raw
+# mono S16LE PCM from stdout. On Droidian/Halium (FuriOS) the mic is the
 # pulse source `audio-manager-input`; pipewire-pulse routes pulse clients
-# to the default source, whereas raw PipeWire AUTOCONNECT never links
-# without a session manager (verified on FLX1 2026-12-28). Linked by
-# soname in build.rs (the phone ships the libpulse0 runtime, not
-# libpulse-dev). Runtime dep: libpulse0. (Former PipeWire backend lives in
-# git history.)
+# to the default source. Raw PipeWire AUTOCONNECT never links without a
+# session manager, and the FuriOS libpulse fork's simple API (pa_simple)
+# returns "Invalid argument" for every spec — but `parec` (async pulse)
+# records fine (verified on FLX1 2026-12-28). Runtime dep: pulseaudio-utils
+# (parec). No native linking needed for capture.
 
 # Fingerprinting: libchromaprint via hand-rolled FFI (src/engine/fingerprint.rs).
 # NOT the chromaprint-sys-next crate: its latest release (1.6.0) has a broken
