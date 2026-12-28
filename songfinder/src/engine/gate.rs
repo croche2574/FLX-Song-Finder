@@ -119,6 +119,8 @@ pub struct Gate {
     silence_run: f32,
     zero_run: f32,
     mic_silence_reported: bool,
+    /// Frame counter for periodic diagnostic logging.
+    frame_idx: u64,
 }
 
 impl Gate {
@@ -148,6 +150,7 @@ impl Gate {
             silence_run: 0.0,
             zero_run: 0.0,
             mic_silence_reported: false,
+            frame_idx: 0,
         }
     }
 
@@ -221,6 +224,10 @@ impl Gate {
             self.zero_run += dt;
             if self.zero_run >= self.cfg.zero_warn_secs && !self.mic_silence_reported {
                 self.mic_silence_reported = true;
+                log::warn!(
+                    "gate: MicSilence — pure digital silence for {:.1}s (hardware mic switch?)",
+                    self.zero_run
+                );
                 actions.push(GateAction::MicSilence);
             }
         } else {
@@ -333,6 +340,10 @@ impl Gate {
                     self.state = State::Tracking;
                     self.change_run = 0.0;
                     self.chroma_prev = None;
+                    log::info!(
+                        "gate: TrackStart (music_run={:.2}s, start_abs={start_abs})",
+                        self.music_run
+                    );
                     actions.push(GateAction::TrackStart { start_abs });
                 }
             }
@@ -349,9 +360,24 @@ impl Gate {
                     let start_abs = self.written.saturating_sub(rewind as u64);
                     self.change_run = 0.0;
                     self.chroma_prev = None;
+                    log::info!("gate: TrackChanged (start_abs={start_abs})");
                     actions.push(GateAction::TrackChanged { start_abs });
                 }
             }
+        }
+
+        // Periodic diagnostic (~1/s): mic level vs the gate thresholds, so
+        // sensitivity can be tuned against real on-device numbers.
+        self.frame_idx += 1;
+        if self.frame_idx % 43 == 0 {
+            log::info!(
+                "gate: rms={rms:.4} score={score:.3} music_run={:.2}s state={:?} structure={structure:.2}",
+                rms,
+                score,
+                self.music_run,
+                self.state,
+                structure
+            );
         }
 
         actions
