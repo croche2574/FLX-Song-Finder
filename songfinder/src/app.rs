@@ -2,8 +2,11 @@
 //!
 //! One window: the listening switch (bound to the GSettings key the
 //! quick-settings plugin also drives), a status/current-song card, the
-//! identified-tracks list (newest first, with time/date per entry), and a
-//! settings window for the AcoustID keys + detection tuning.
+//! identified-tracks list (newest first, with time/date per entry), and
+//! an in-window settings page (AcoustID keys + detection tuning) reached
+//! via the header gear. Settings live in the SAME window (Stack
+//! navigation) — a separate PreferencesWindow zombie-state'd on Phosh
+//! ("shown after it has been destroyed", uncloseable via the switcher).
 //!
 //! Threading: the glib channel receiver is attached to the main context;
 //! engine threads emit EngineEvent through the sender. All UI mutation and
@@ -134,9 +137,50 @@ fn build_ui(app: &libadwaita::Application, online: Arc<AtomicBool>) {
     toolbar.set_content(Some(&root));
     window.set_content(Some(&toolbar));
 
-    // Settings window (AcoustID keys + detection tuning).
-    let settings_window = build_settings_window(&settings, &lookup_cfg, &params);
-    settings_btn.connect_clicked(move |_| settings_window.present());
+    // ---- in-window navigation (main <-> settings) -----------------------
+    // A separate PreferencesWindow misbehaved on Phosh (zombie window:
+    // "shown after it has been destroyed", uncloseable via the switcher).
+    // In-window Stack navigation is the mobile pattern and removes the
+    // second window entirely.
+    let stack = gtk4::Stack::new();
+    stack.add_named(&root, Some("main"));
+    let settings_page = build_settings_page(&settings, &lookup_cfg, &params);
+    stack.add_named(&settings_page, Some("settings"));
+    toolbar.set_content(Some(&stack));
+
+    let back_btn = gtk4::Button::builder()
+        .icon_name("go-previous-symbolic")
+        .tooltip_text("Back")
+        .build();
+    back_btn.set_visible(false);
+    header.pack_start(&back_btn);
+
+    // Gear -> settings page. (Receiver and closure-captured handles must be
+    // separate clones: connect_clicked borrows its receiver while the
+    // closure moves its captures.)
+    {
+        let stack = stack.clone();
+        let back_btn = back_btn.clone();
+        let gear = settings_btn.clone();
+        let gear_receiver = settings_btn.clone();
+        gear_receiver.connect_clicked(move |_| {
+            stack.set_visible_child_name("settings");
+            back_btn.set_visible(true);
+            gear.set_visible(false);
+        });
+    }
+    // Back -> main page.
+    {
+        let stack = stack.clone();
+        let gear = settings_btn.clone();
+        let back = back_btn.clone();
+        let back_receiver = back_btn.clone();
+        back_receiver.connect_clicked(move |_| {
+            stack.set_visible_child_name("main");
+            back.set_visible(false);
+            gear.set_visible(true);
+        });
+    }
 
     // ---- initial state (must run BEFORE the drain closure below takes
     // ownership of the widgets) --------------------------------------------
@@ -230,16 +274,19 @@ fn format_meta(t: &store::IdentifiedTrack) -> String {
     }
 }
 
-fn build_settings_window(
+fn build_settings_page(
     settings: &gio::Settings,
     lookup_cfg: &Arc<Mutex<LookupConfig>>,
     params: &Arc<Mutex<EngineParams>>,
-) -> libadwaita::PreferencesWindow {
-    let window = libadwaita::PreferencesWindow::new();
-    window.set_title(Some("Song Finder Settings"));
+) -> gtk4::ScrolledWindow {
+    let scroller = gtk4::ScrolledWindow::new();
+    let box_ = gtk4::Box::new(gtk4::Orientation::Vertical, 18);
+    box_.set_margin_top(18);
+    box_.set_margin_bottom(18);
+    box_.set_margin_start(12);
+    box_.set_margin_end(12);
 
-    // --- AcoustID group (window.add takes a PreferencesPage, so groups are
-    // wrapped in pages). ---
+    // --- AcoustID group ---
     let acoustid_group = libadwaita::PreferencesGroup::new();
     acoustid_group.set_title("AcoustID");
     acoustid_group.set_description(Some(
@@ -278,9 +325,7 @@ fn build_settings_window(
 
     acoustid_group.add(&app_key_row);
     acoustid_group.add(&user_key_row);
-    let acoustid_page = libadwaita::PreferencesPage::new();
-    acoustid_page.add(&acoustid_group);
-    window.add(&acoustid_page);
+    box_.append(&acoustid_group);
 
     // --- Detection group ---
     let detection_group = libadwaita::PreferencesGroup::new();
@@ -329,9 +374,8 @@ fn build_settings_window(
 
     detection_group.add(&min_score_row);
     detection_group.add(&sensitivity_row);
-    let detection_page = libadwaita::PreferencesPage::new();
-    detection_page.add(&detection_group);
-    window.add(&detection_page);
+    box_.append(&detection_group);
 
-    window
+    scroller.set_child(Some(&box_));
+    scroller
 }
