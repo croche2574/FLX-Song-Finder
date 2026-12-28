@@ -32,6 +32,15 @@ pub const FRAME: usize = 1024;
 /// Run the FFT every Nth frame (~93 ms).
 const SPECTRUM_EVERY: usize = 4;
 
+/// Software gain applied to the gate's FEATURE domain only (not the ring /
+/// fingerprint). This FLX1's mic path is ~10x quieter than a typical phone
+/// mic — ALSA capture volume and pulse source are both maxed, yet loud music
+/// pressed against the mic only reaches RMS ~0.06 (peak 0.0626 measured). The
+/// gain brings the signal into the range the thresholds expect. The ring (and
+/// therefore the fingerprint handed to AcoustID) stays at the original level,
+/// so identification matches cleanly. f32 feature domain => no clipping.
+const FEATURE_GAIN: f32 = 8.0;
+
 #[derive(Debug, Clone)]
 pub struct GateConfig {
     pub music_threshold: f32,
@@ -192,7 +201,9 @@ impl Gate {
             }
             self.written += 1;
 
-            self.frame.push(s as f32 / 32768.0);
+            // Gain applies to the feature domain only; the ring keeps the
+            // original samples (clean fingerprint for AcoustID).
+            self.frame.push(s as f32 / 32768.0 * FEATURE_GAIN);
             if self.frame.len() == FRAME {
                 let frame = std::mem::take(&mut self.frame);
                 actions.extend(self.process_frame(&frame, dt));
@@ -371,7 +382,7 @@ impl Gate {
         self.frame_idx += 1;
         if self.frame_idx % 43 == 0 {
             log::info!(
-                "gate: rms={rms:.4} score={score:.3} music_run={:.2}s state={:?} structure={structure:.2}",
+                "gate: rms={rms:.4} score={score:.3} music_run={:.2}s state={:?} structure={structure:.2} ent={entropy:.3} flux={flux:.3} cen={centroid:.0} zcr={zcr:.3}",
                 self.music_run,
                 self.state
             );
