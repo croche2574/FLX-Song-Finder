@@ -134,7 +134,9 @@ fn build_ui(app: &libadwaita::Application, online: Arc<AtomicBool>) {
     root.append(&toggle_row);
     root.append(&status_label);
     root.append(&scroller);
-    toolbar.set_content(Some(&root));
+    // NB: do NOT set_content(&root) here — root is parented into the Stack
+    // below (add_named). Parenting it to the toolbar first breaks the
+    // widget tree (gtk_widget_set_parent assertion on the phone).
     window.set_content(Some(&toolbar));
 
     // ---- in-window navigation (main <-> settings) -----------------------
