@@ -113,6 +113,20 @@ impl Store {
             .is_ok()
     }
 
+    /// True if a track with this artist+title was identified within
+    /// `cooldown_secs` — the AudD result-dedup check (don't re-add the same
+    /// song while it is the one playing).
+    pub fn identified_recent(&self, artist: &str, title: &str, cooldown_secs: i64) -> bool {
+        let cutoff = chrono::Utc::now().timestamp() - cooldown_secs;
+        self.conn
+            .query_row(
+                "SELECT 1 FROM identified WHERE artist = ?1 AND title = ?2 AND ts >= ?3",
+                rusqlite::params![artist, title, cutoff],
+                |_| Ok(()),
+            )
+            .is_ok()
+    }
+
     /// Queue a fingerprint for lookup. Records the dedup sighting.
     /// Returns false if already pending (same fp_key) — caller skips.
     pub fn queue_lookup(&self, fp_key: &str, fingerprint: &str, duration: u32) -> bool {

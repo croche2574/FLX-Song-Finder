@@ -45,19 +45,22 @@ fn build_ui(app: &libadwaita::Application, online: Arc<AtomicBool>) {
     let params = Arc::new(Mutex::new(EngineParams {
         gate_sensitivity: settings::gate_sensitivity(&settings),
         ring_secs: settings::ring_secs(&settings),
-        dedup_cooldown_secs: settings::dedup_cooldown_secs(&settings),
     }));
     let lookup_cfg = Arc::new(Mutex::new(LookupConfig::from_settings(&settings)));
+
+    // RAM channel carrying WAV clips from the analysis loop to the lookup
+    // worker. Audio travels in memory only — it is never written to disk.
+    let (audd_tx, audd_rx) = mpsc::channel::<Vec<u8>>();
 
     {
         // Supervisor: owns the capture/analysis pipeline lifetime.
         let sink = sink.clone();
         let params = params.clone();
-        std::thread::spawn(move || engine::spawn_supervisor(cmd_rx, sink, params));
+        std::thread::spawn(move || engine::spawn_supervisor(cmd_rx, sink, params, audd_tx));
     }
-    // Lookup worker: lives for the app's whole lifetime, drains the queue
-    // when online.
-    engine::spawn_lookup_worker(online, sink.clone(), lookup_cfg.clone());
+    // Lookup worker: lives for the app's whole lifetime, identifies clips
+    // via AudD when online.
+    engine::spawn_lookup_worker(online, sink.clone(), lookup_cfg.clone(), audd_rx);
 
     // React to ANY change of the settings (in-app switch, quick-settings
     // plugin tile, or another process): restart/stop the engine and refresh
@@ -72,13 +75,11 @@ fn build_ui(app: &libadwaita::Application, online: Arc<AtomicBool>) {
                 let mut p = params.lock().expect("params lock");
                 p.gate_sensitivity = s.double("gate-sensitivity");
                 p.ring_secs = s.int("ring-secs") as u32;
-                p.dedup_cooldown_secs = s.int("dedup-cooldown-secs") as i64;
             }
             {
                 let mut c = lookup_cfg.lock().expect("lookup cfg lock");
-                c.app_key = s.string("app-key").to_string();
-                c.user_key = s.string("user-key").to_string();
-                c.min_score = s.double("min-score");
+                c.audd_token = s.string("audd-token").to_string();
+                c.dedup_cooldown_secs = s.int("dedup-cooldown-secs") as i64;
             }
         }
     });
@@ -288,72 +289,40 @@ fn build_settings_page(
     box_.set_margin_start(12);
     box_.set_margin_end(12);
 
-    // --- AcoustID group ---
-    let acoustid_group = libadwaita::PreferencesGroup::new();
-    acoustid_group.set_title("AcoustID");
-    acoustid_group.set_description(Some(
-        "Application key: register at acoustid.org/new-application. \
-         User key: from acoustid.org/api-key (required for lookups since 2027-01-01).",
+    // --- AudD group ---
+    let audd_group = libadwaita::PreferencesGroup::new();
+    audd_group.set_title("AudD");
+    audd_group.set_description(Some(
+        "API token from dashboard.audd.io — the first 300 requests are free \
+         (no credit card); the 'test' token works for limited validation. \
+         AudD identifies songs from any point in a track (mid-song works).",
     ));
 
     // EntryRow: no builder chain in this binding generation — set the
     // "title"/"text" properties via the generic glib property API. Use
     // connect_notify_LOCAL (no Send/Sync bound — UI-thread only), so the
     // closure may capture the settings object.
-    let app_key_row = libadwaita::EntryRow::new();
-    app_key_row.set_property("title", "Application key");
-    app_key_row.set_property("text", settings::app_key(settings).as_str());
-    app_key_row.connect_notify_local(Some("text"), {
+    let audd_token_row = libadwaita::EntryRow::new();
+    audd_token_row.set_property("title", "API token");
+    audd_token_row.set_property("text", settings::audd_token(settings).as_str());
+    audd_token_row.connect_notify_local(Some("text"), {
         let settings = settings.clone();
         let lookup_cfg = lookup_cfg.clone();
         move |row: &libadwaita::EntryRow, _| {
             let t: glib::GString = row.property("text");
-            let _ = settings.set_string("app-key", t.as_str());
-            lookup_cfg.lock().expect("cfg lock").app_key = t.to_string();
-        }
-    });
-    let user_key_row = libadwaita::EntryRow::new();
-    user_key_row.set_property("title", "User key");
-    user_key_row.set_property("text", settings::user_key(settings).as_str());
-    user_key_row.connect_notify_local(Some("text"), {
-        let settings = settings.clone();
-        let lookup_cfg = lookup_cfg.clone();
-        move |row: &libadwaita::EntryRow, _| {
-            let t: glib::GString = row.property("text");
-            let _ = settings.set_string("user-key", t.as_str());
-            lookup_cfg.lock().expect("cfg lock").user_key = t.to_string();
+            let _ = settings.set_string("audd-token", t.as_str());
+            lookup_cfg.lock().expect("cfg lock").audd_token = t.to_string();
         }
     });
 
-    acoustid_group.add(&app_key_row);
-    acoustid_group.add(&user_key_row);
-    box_.append(&acoustid_group);
+    audd_group.add(&audd_token_row);
+    box_.append(&audd_group);
 
     // --- Detection group ---
     let detection_group = libadwaita::PreferencesGroup::new();
     detection_group.set_title("Detection");
 
     // SpinRow::new(adjustment, climb_rate, digits) — 3 args (C API shape).
-    let min_adj = gtk4::Adjustment::new(
-        settings::min_score(settings),
-        0.0,
-        1.0,
-        0.05,
-        0.1,
-        1.0,
-    );
-    let min_score_row = libadwaita::SpinRow::new(Some(&min_adj), 0.1, 2);
-    min_score_row.set_title("Minimum match score");
-    min_score_row.connect_notify_local(Some("value"), {
-        let settings = settings.clone();
-        let lookup_cfg = lookup_cfg.clone();
-        move |row: &libadwaita::SpinRow, _| {
-            let v = row.value();
-            let _ = settings.set_double("min-score", v);
-            lookup_cfg.lock().expect("cfg lock").min_score = v;
-        }
-    });
-
     let sens_adj = gtk4::Adjustment::new(
         settings::gate_sensitivity(settings),
         0.0,
@@ -374,7 +343,6 @@ fn build_settings_page(
         }
     });
 
-    detection_group.add(&min_score_row);
     detection_group.add(&sensitivity_row);
     box_.append(&detection_group);
 

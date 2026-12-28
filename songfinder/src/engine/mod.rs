@@ -1,26 +1,40 @@
-//! Engine: capture -> gate -> fingerprint -> queue -> (online) lookup.
+//! Engine: capture -> gate -> ring -> WAV clip -> (online) AudD lookup.
 //!
-//! Threading model (all PipeWire objects stay on the capture thread; all
-//! communication is via channels — see engine/capture.rs and
-//! research/detection-strategies.md):
+//! Threading model (all communication is via channels):
 //!
 //!   supervisor thread  — starts/stops the pipeline on EngineCmd::Listen
-//!   capture thread     — PipeWire mic loop (owns all pw objects)
+//!   capture thread     — parec subprocess loop (mono S16LE 44.1 kHz)
 //!   analysis thread    — music gate + RAM ring + onset/change detection;
-//!                        fingerprints clips and queues them for lookup
-//!   lookup worker      — drains the pending queue when online (spawned once,
-//!                        lives for the app's lifetime)
+//!                        on music, cuts a WAV clip and sends it over a RAM
+//!                        channel (audio never touches disk)
+//!   lookup worker      — receives clips when online, identifies them via
+//!                        AudD, dedups results, stores metadata
+//!                        (spawned once, lives for the app's lifetime)
 //!
-//! Events flow back to the main thread through a glib channel sink.
+//! Events flow back to the main thread through a channel sink drained on
+//! the GTK main loop.
+//!
+//! Why AudD replaced AcoustID (research/acoustid-api.md + on-device tests
+//! 2026-12-28): AcoustID's chromaprint index is start-of-track aligned and
+//! could not match mid-song snippets; AudD's constellation fingerprinting
+//! identifies a clip from anywhere in a track. See src/audd.rs.
 
 pub mod capture;
-pub mod fingerprint;
 pub mod gate;
 
-use crate::acoustid::client;
+use crate::audd;
 use crate::store::{self, Store};
+use gtk4::gio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Minimum interval between AudD requests triggered by song-CHANGE detection
+/// while music plays continuously. The change detector misfires on this
+/// device's quiet mic (~every 10 s), so change-triggered captures are
+/// throttled to bound the request budget. Track starts (a genuine new track
+/// after silence) bypass this — see analysis_loop.
+const MIN_QUERY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Events the engine emits for the UI / notification layer.
 #[derive(Debug, Clone)]
@@ -43,7 +57,7 @@ pub enum EngineCmd {
     Shutdown,
 }
 
-/// Thread-safe event emitter (wraps the glib channel sender).
+/// Thread-safe event emitter (wraps the channel sender).
 #[derive(Clone)]
 pub struct EventSink(Arc<dyn Fn(EngineEvent) + Send + Sync>);
 
@@ -56,41 +70,37 @@ impl EventSink {
     }
 }
 
-/// Plain-data snapshot of the settings the engine needs (kept out of
+/// Plain-data snapshot of the settings the analysis loop needs (kept out of
 /// gio objects so threads never touch GSettings directly).
 #[derive(Clone, Debug)]
 pub struct EngineParams {
     pub gate_sensitivity: f64,
     pub ring_secs: u32,
-    pub dedup_cooldown_secs: i64,
 }
 
-/// Config the lookup worker reads per attempt (user can edit keys while
+/// Config the lookup worker reads per attempt (user can edit the token while
 /// running; the main thread updates this on settings changes).
 #[derive(Clone, Debug, Default)]
 pub struct LookupConfig {
-    pub app_key: String,
-    pub user_key: String,
-    pub min_score: f64,
+    pub audd_token: String,
+    pub dedup_cooldown_secs: i64,
 }
 
 impl LookupConfig {
     pub fn from_settings(s: &gio::Settings) -> Self {
         LookupConfig {
-            app_key: crate::settings::app_key(s),
-            user_key: crate::settings::user_key(s),
-            min_score: crate::settings::min_score(s),
+            audd_token: crate::settings::audd_token(s),
+            dedup_cooldown_secs: crate::settings::dedup_cooldown_secs(s),
         }
     }
 }
-
-use gtk4::gio;
 
 /// Long-running supervisor: owns the capture/analysis pipeline lifetime.
 pub fn spawn_supervisor(
     cmd_rx: mpsc::Receiver<EngineCmd>,
     sink: EventSink,
     params: Arc<Mutex<EngineParams>>,
+    audd_tx: mpsc::Sender<Vec<u8>>,
 ) {
     let mut pipeline: Option<Pipeline> = None;
 
@@ -98,7 +108,7 @@ pub fn spawn_supervisor(
         match cmd_rx.recv() {
             Ok(EngineCmd::Listen(true)) => {
                 if pipeline.is_none() {
-                    match start_pipeline(&sink, &params) {
+                    match start_pipeline(&sink, &params, audd_tx.clone()) {
                         Ok(p) => {
                             log::info!("engine: pipeline started");
                             pipeline = Some(p);
@@ -147,7 +157,11 @@ impl Pipeline {
     }
 }
 
-fn start_pipeline(sink: &EventSink, params: &Arc<Mutex<EngineParams>>) -> Result<Pipeline, String> {
+fn start_pipeline(
+    sink: &EventSink,
+    params: &Arc<Mutex<EngineParams>>,
+    audd_tx: mpsc::Sender<Vec<u8>>,
+) -> Result<Pipeline, String> {
     let (chunk_tx, chunk_rx) = mpsc::channel::<Vec<i16>>();
     let capture = capture::start_mic(chunk_tx)?;
 
@@ -156,7 +170,7 @@ fn start_pipeline(sink: &EventSink, params: &Arc<Mutex<EngineParams>>) -> Result
     let params_snap = params.lock().expect("params lock").clone();
 
     let analysis = std::thread::spawn(move || {
-        analysis_loop(chunk_rx, ctrl_rx, sink2, params_snap);
+        analysis_loop(chunk_rx, ctrl_rx, sink2, params_snap, audd_tx);
     });
 
     sink.emit(EngineEvent::Status("Listening for music…".into()));
@@ -167,32 +181,28 @@ fn start_pipeline(sink: &EventSink, params: &Arc<Mutex<EngineParams>>) -> Result
     })
 }
 
-/// The analysis thread: gate -> ring -> fingerprint -> queue.
+/// The analysis thread: gate -> ring -> (on music) WAV clip -> AudD channel.
 fn analysis_loop(
     chunk_rx: mpsc::Receiver<Vec<i16>>,
     ctrl_rx: mpsc::Receiver<()>,
     sink: EventSink,
     params: EngineParams,
+    audd_tx: mpsc::Sender<Vec<u8>>,
 ) {
-    // One Store connection per thread (SQLite WAL handles multi-connection).
-    let store = match Store::open(store::default_path()) {
-        Ok(s) => s,
-        Err(e) => {
-            sink.emit(EngineEvent::Status(format!("store error: {e}")));
-            return;
-        }
-    };
-
     let mut gate = gate::Gate::new(&gate::GateConfig::from_sensitivity(
         params.gate_sensitivity,
         params.ring_secs,
     ));
 
-    // Pending capture: the ring position (absolute sample index) of an
-    // estimated track start we want to fingerprint once enough audio has
-    // accumulated (AcoustID needs a reasonably long from-start clip).
+    // Pending capture: the ring position (absolute sample index) of a
+    // track start / change we want to clip once enough audio has
+    // accumulated. `pending_priority` marks a capture triggered by a genuine
+    // track start (after silence), which bypasses the request throttle.
     let mut pending_start: Option<u64> = None;
+    let mut pending_priority = false;
     let mut mic_silence_reported = false;
+    // Throttle bookkeeping: when the last AudD request went out.
+    let mut last_query: Option<Instant> = None;
 
     loop {
         // Non-blocking ctrl poll, then block on audio with a timeout so
@@ -200,7 +210,7 @@ fn analysis_loop(
         if ctrl_rx.try_recv().is_ok() {
             break;
         }
-        let samples = match chunk_rx.recv_timeout(std::time::Duration::from_millis(500)) {
+        let samples = match chunk_rx.recv_timeout(Duration::from_millis(500)) {
             Ok(s) => s,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -218,14 +228,20 @@ fn analysis_loop(
                 gate::GateAction::AudioResumed => {
                     mic_silence_reported = false;
                 }
-                gate::GateAction::TrackStart { start_abs }
-                | gate::GateAction::TrackChanged { start_abs } => {
+                gate::GateAction::TrackStart { start_abs } => {
+                    // A genuine new track began after silence: always
+                    // identify it (bypass the throttle).
                     pending_start = Some(start_abs);
-                    if matches!(action, gate::GateAction::TrackChanged { .. }) {
-                        sink.emit(EngineEvent::Note(
-                            "Song change detected — capturing from the change point.".into(),
-                        ));
-                    }
+                    pending_priority = true;
+                }
+                gate::GateAction::TrackChanged { start_abs } => {
+                    // Mid-stream song change: misfire-prone on this device,
+                    // so this capture respects the request throttle.
+                    pending_start = Some(start_abs);
+                    pending_priority = false;
+                    sink.emit(EngineEvent::Note(
+                        "Song change detected — capturing from the change point.".into(),
+                    ));
                 }
             }
         }
@@ -238,35 +254,36 @@ fn analysis_loop(
             let available = written.saturating_sub(start);
             let min_samples = (12.0 * gate.sample_rate() as f64) as u64;
             if available >= min_samples {
-                // Take up to 45 s from the start point (longer clips add
-                // little to AcoustID matching and cost more CPU).
-                let max_samples = (45.0 * gate.sample_rate() as f64) as u64;
-                let take = available.min(max_samples);
-                let clip = gate.ring_slice(start, take as usize);
                 pending_start = None;
+                // Dedup throttle: change-triggered captures go out at most
+                // once per MIN_QUERY_INTERVAL; track starts always go.
+                if !pending_priority {
+                    if let Some(lq) = last_query {
+                        if lq.elapsed() < MIN_QUERY_INTERVAL {
+                            log::debug!(
+                                "change-capture throttled ({:?} since last query)",
+                                lq.elapsed()
+                            );
+                            continue;
+                        }
+                    }
+                }
+                // AudD's standard endpoint analyses the first 12 s, so a
+                // 12 s clip is the right size. Mid-song is fine now.
+                let clip = gate.ring_slice(start, min_samples as usize);
                 if clip.is_empty() {
                     continue;
                 }
-                match fingerprint::fingerprint(&clip, gate.sample_rate()) {
-                    Some((fp, duration)) => {
-                        let fp_key = fp.clone(); // base64 fp is short; use as dedup key
-                        if store.seen_recent(&fp_key, params.dedup_cooldown_secs) {
-                            sink.emit(EngineEvent::Note(
-                                "Same fingerprint as a recent capture — skipped (dedup).".into(),
-                            ));
-                        } else if store.queue_lookup(&fp_key, &fp, duration) {
-                            sink.emit(EngineEvent::Status(format!(
-                                "Captured {:.0}s of audio — queued for identification.",
-                                duration as f64
-                            )));
-                        }
-                    }
-                    None => {
-                        sink.emit(EngineEvent::Note(
-                            "Fingerprinting failed for this clip.".into(),
-                        ));
-                    }
+                let wav = audd::pcm_to_wav(&clip, gate.sample_rate());
+                last_query = Some(Instant::now());
+                sink.emit(EngineEvent::Status(
+                    "Captured 12s of audio — sending for identification.".into(),
+                ));
+                if audd_tx.send(wav).is_err() {
+                    log::warn!("lookup worker channel closed; clip dropped");
                 }
+                // The clip (and the ring's PCM) are dropped here — audio is
+                // never written to disk.
             }
             // else: not enough audio yet — keep pending_start and retry
             // on the next chunk (the ring will grow).
@@ -276,13 +293,14 @@ fn analysis_loop(
     sink.emit(EngineEvent::Status("Analysis stopped.".into()));
 }
 
-/// The lookup worker: drains the pending queue when the phone is online.
-/// Runs for the app's whole lifetime; rate-limited and backoff-aware
-/// (research/acoustid-api.md: ~3 req/s max, 429 -> wait longer).
+/// The lookup worker: receives WAV clips over the channel and identifies
+/// them via AudD when the phone is online. Runs for the app's whole
+/// lifetime. Audio is transient (RAM only) and never persisted.
 pub fn spawn_lookup_worker(
     online: Arc<AtomicBool>,
     sink: EventSink,
     cfg: Arc<Mutex<LookupConfig>>,
+    audd_rx: mpsc::Receiver<Vec<u8>>,
 ) {
     std::thread::spawn(move || {
         let store = match Store::open(store::default_path()) {
@@ -292,106 +310,70 @@ pub fn spawn_lookup_worker(
                 return;
             }
         };
-        let mut last_attempt = std::time::Instant::now()
-            - std::time::Duration::from_secs(10);
-        let mut rate_limit = std::time::Duration::from_millis(400);
-        let mut dead_letters = 0u32;
 
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            // Block for a clip (with a timeout so we re-check `online`).
+            let wav = match audd_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(w) => w,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
 
             if !online.load(Ordering::Relaxed) {
+                log::info!("offline — dropping clip (not persisted)");
                 continue;
             }
-            let Some(pending) = store.next_pending() else {
-                continue;
-            };
-            // Respect the global rate limit (>= ~400 ms between requests,
-            // service guideline is 3 req/s per user).
-            let since = last_attempt.elapsed();
-            if since < rate_limit {
-                std::thread::sleep(rate_limit - since);
-            }
-            last_attempt = std::time::Instant::now();
 
-            let (app_key, user_key, min_score) = {
+            let (token, cooldown) = {
                 let c = cfg.lock().expect("lookup cfg lock");
-                (c.app_key.clone(), c.user_key.clone(), c.min_score)
+                (c.audd_token.clone(), c.dedup_cooldown_secs)
             };
 
-            match client::lookup(
-                &app_key,
-                &user_key,
-                &pending.fingerprint,
-                pending.duration,
-                min_score,
-            ) {
-                client::LookupOutcome::Matched(m) => {
+            match audd::recognize(&token, &wav) {
+                Ok(Some(track)) => {
                     log::info!(
-                        "lookup MATCHED: {:?} — {:?} (score {:.3}, {}s clip)",
-                        m.title,
-                        m.artist,
-                        m.score,
-                        pending.duration
+                        "AudD MATCHED: {} — {} (timecode {})",
+                        track.artist,
+                        track.title,
+                        track.timecode.as_deref().unwrap_or("?")
                     );
-                    let track = store::NewIdentified {
-                        title: m.title,
-                        artist: m.artist,
-                        album: m.album,
-                        score: m.score,
-                        acoustid: m.acoustid,
-                        mbid: m.mbid,
-                        fp_key: pending.fp_key.clone(),
-                        source: "mic".into(),
-                    };
-                    match store.insert_identified(&track) {
-                        Ok(t) => {
-                            store.finish_pending(pending.id, true);
-                            dead_letters = 0;
-                            rate_limit = std::time::Duration::from_millis(400);
-                            sink.emit(EngineEvent::TrackIdentified(t));
+                    // Result dedup: don't re-add the same song within the
+                    // cooldown — it's just the one still playing.
+                    if store.identified_recent(&track.artist, &track.title, cooldown) {
+                        log::info!(
+                            "dedup: '{}' already identified recently — skipped",
+                            track.title
+                        );
+                        sink.emit(EngineEvent::Note(
+                            "Same track as a recent identification — skipped (dedup).".into(),
+                        ));
+                    } else {
+                        let new = store::NewIdentified {
+                            title: track.title,
+                            artist: track.artist,
+                            album: track.album,
+                            // AudD returns a definitive match (no 0..1 score).
+                            score: 1.0,
+                            acoustid: None,
+                            mbid: None,
+                            fp_key: String::new(),
+                            source: "audd".into(),
+                        };
+                        match store.insert_identified(&new) {
+                            Ok(t) => sink.emit(EngineEvent::TrackIdentified(t)),
+                            Err(e) => log::error!("store insert failed: {e}"),
                         }
-                        Err(e) => log::error!("store insert failed: {e}"),
                     }
                 }
-                client::LookupOutcome::NoMatch => {
-                    log::info!(
-                        "lookup NoMatch (fp={}, {}s clip, min_score={:.2})",
-                        pending.fp_key,
-                        pending.duration,
-                        min_score
-                    );
-                    // NoMatch is DEFINITIVE — the fingerprint matches nothing
-                    // (or nothing above min_score). Retrying the same
-                    // fingerprint returns the same answer, so delete it
-                    // instead of keeping it for retry (was wasting 4x lookups).
-                    store.finish_pending(pending.id, true);
+                Ok(None) => {
+                    log::info!("AudD: no match for this clip");
                     sink.emit(EngineEvent::Note(
-                        "No confident match (below min-score or not in database).".into(),
+                        "No match (not in AudD's database, or too noisy).".into(),
                     ));
                 }
-                client::LookupOutcome::RateLimited => {
-                    // Documented behavior: wait, and wait LONGER on repeat.
-                    rate_limit = (rate_limit * 2).min(std::time::Duration::from_secs(300));
-                    store.finish_pending(pending.id, false);
-                    log::info!("AcoustID rate-limited; backing off to {rate_limit:?}");
-                }
-                client::LookupOutcome::UserKeyRequired => {
-                    // From 2027-01-01 lookups require a user key (error 21).
-                    store.finish_pending(pending.id, false);
-                    sink.emit(EngineEvent::Note(
-                        "AcoustID requires your user key — add it in Settings \
-                         (acoustid.org/api-key).".into(),
-                    ));
-                    std::thread::sleep(std::time::Duration::from_secs(120));
-                }
-                client::LookupOutcome::Error(e) => {
-                    dead_letters += 1;
-                    store.finish_pending(pending.id, dead_letters >= 3);
-                    if dead_letters >= 3 {
-                        dead_letters = 0;
-                    }
-                    log::warn!("lookup error: {e}");
+                Err(e) => {
+                    log::warn!("AudD lookup error: {e}");
+                    sink.emit(EngineEvent::Note(format!("Recognition error: {e}")));
                 }
             }
         }

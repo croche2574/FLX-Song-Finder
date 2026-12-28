@@ -19,23 +19,16 @@
       <default>false</default>
       <summary>Listen for music</summary>
       <description>Master toggle. When true, the engine captures from the
-      microphone, runs the music gate, and identifies tracks via AcoustID.
+      microphone, runs the music gate, and identifies tracks via AudD.
       Driven by the Phosh quick-settings tile and the in-app switch.</description>
     </key>
 
-    <key name="app-key" type="s">
+    <key name="audd-token" type="s">
       <default>''</default>
-      <summary>AcoustID application key</summary>
-      <description>Developer key registered at https://acoustid.org/new-application.
-      Sent as the Acoustid-App-Key header.</description>
-    </key>
-
-    <key name="user-key" type="s">
-      <default>''</default>
-      <summary>AcoustID user key</summary>
-      <description>End-user key from https://acoustid.org/api-key. Required for
-      lookups since 2027-01-01 (AcoustID error 21). Sent as the
-      Acoustid-User-Key header. Never hardcode this.</description>
+      <summary>AudD API token</summary>
+      <description>Token from https://dashboard.audd.io/ (first 300 requests
+      free, no credit card). Sent as the api_token form field. The 'test'
+      token works for limited validation. Never hardcode a real token.</description>
     </key>
 
     <key name="gate-sensitivity" type="d">
@@ -46,20 +39,13 @@
       obvious music (more false triggers, more API calls).</description>
     </key>
 
-    <key name="min-score" type="d">
-      <default>0.8</default>
-      <range min="0.0" max="1.0"/>
-      <summary>Minimum match score</summary>
-      <description>Lowest AcoustID score recorded as an identification. Mic
-      captures score lower than clean file rips; tune on-device.</description>
-    </key>
-
     <key name="dedup-cooldown-secs" type="i">
       <default>21600</default>
       <range min="0" max="604800"/>
-      <summary>Fingerprint dedup cooldown (seconds)</summary>
-      <description>Skip a lookup for a fingerprint seen within this window
-      (default 6 h). Saves battery and AcoustID rate-limit budget.</description>
+      <summary>Identified-track dedup cooldown (seconds)</summary>
+      <description>Skip re-adding a track with the same artist+title that was
+      identified within this window (default 6 h). Saves battery and AudD
+      request budget when the same song plays for a while.</description>
     </key>
 
     <key name="capture-source" type="s">

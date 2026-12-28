@@ -2,7 +2,7 @@
 name = "song-finder"
 version = "0.1.0"
 edition = "2021"
-description = "Ambient song recognition for Phosh (FuriLabs FLX phones) using AcoustID"
+description = "Ambient song recognition for Phosh (FuriLabs FLX phones) using AudD"
 license = "MIT"
 
 [dependencies]
@@ -23,22 +23,23 @@ libadwaita = { version = "0.9", features = ["v1_6"] }
 # records fine (verified on FLX1 2026-12-28). Runtime dep: pulseaudio-utils
 # (parec). No native linking needed for capture.
 
-# Fingerprinting: libchromaprint via hand-rolled FFI (src/engine/fingerprint.rs).
-# NOT the chromaprint-sys-next crate: its latest release (1.6.0) has a broken
-# build.rs (E0384, kissfft branch) and cannot build. Runtime dependency:
-# libchromaprint (Debian: libchromaprint1) — must be in the package Depends.
-# Probe-verified against fpcalc 2026-12-28: research/probe-results.md.
-# (Build needs: libchromaprint dev headers — Debian: libchromaprint-dev.)
+# Recognition: AudD (api.audd.io) — mid-song-capable constellation
+# fingerprinting, replacing AcoustID (whose chromaprint index is
+# start-of-track aligned and could not match mid-song snippets; verified
+# on-device 2026-12-28). The client is hand-rolled in src/audd.rs over ureq
+# (no codec dependency: clips are wrapped in a WAV header in-process). The
+# libchromaprint FFI + fingerprint module were removed with the backend swap.
 
 # Gate spectral features (stage-2 music detection). See research/detection-strategies.md.
 rustfft = "6"
 
-# Persistence: identified tracks, pending-lookup queue, fingerprint dedup.
-# `bundled` compiles SQLite from source — no system dep.
+# Persistence: identified tracks (artist/title/album + timestamp). The legacy
+# pending/fingerprint tables from the retired AcoustID backend remain in the
+# schema but are unused. `bundled` compiles SQLite from source — no system dep.
 rusqlite = { version = "0.32", features = ["bundled"] }
 
-# AcoustID web service client (blocking HTTP on a dedicated thread;
-# rustls — no OpenSSL dep). See research/acoustid-api.md.
+# AudD music-recognition client (blocking HTTP on a dedicated thread;
+# rustls — no OpenSSL dep). Mid-song capable — see src/audd.rs.
 ureq = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -12,25 +12,25 @@
 //     ├─ analysis loop: music gate (RMS/ZCR/spectral + hysteresis),
 //     │     RAM ring (≤ ring-secs, never on disk), onset & track-change
 //     │     detection                                             [engine::gate]
-//     │     └─ on track start: ring window -> Chromaprint fingerprint
-//     │        (PCM discarded immediately)                  [engine::fingerprint]
-//     │        -> dedup check -> SQLite pending-lookup queue      [store]
+//     │     └─ on music: ring window -> WAV clip -> RAM channel
+//     │        (PCM discarded immediately; audio never on disk)
 //     └─ lookup worker thread: when online (gio::NetworkMonitor),
-//        drain the queue against api.acoustid.org (<=3 req/s,
-//        backoff on 429, user-key aware)                    [acoustid::client]
+//        send clips to api.audd.io (mid-song capable; rate-throttled,
+//        result-deduped)                                             [audd]
 //
 //   main thread: AdwApplication UI (switch, current-song card, identified
 //   list, settings) + libnotify now-playing notification     [app, notify]
 //
 // Privacy/retention invariants (research/detection-strategies.md):
 //   - audio lives only in the bounded RAM ring, overwritten continuously;
-//   - PCM is discarded right after fingerprinting; nothing audio-derived
-//     reaches disk (only metadata + fingerprint hashes + short-lived
-//     pending fingerprints in KB);
-//   - AcoustID receives fingerprints, never audio, and only when online.
+//   - the WAV clip is sent to AudD over HTTPS and discarded — nothing
+//     audio-derived reaches disk (only track metadata: artist/title/album);
+//   - AudD receives the clip (transiently) and only when online. AcoustID
+//     was replaced because its chromaprint index is start-of-track aligned
+//     and could not match mid-song snippets (verified on-device).
 
-mod acoustid;
 mod app;
+mod audd;
 mod engine;
 mod netwatch;
 mod notify;

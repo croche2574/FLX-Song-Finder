@@ -23,20 +23,12 @@ pub fn set_listening(s: &gio::Settings, on: bool) {
     s.set_boolean("listening", on).expect("write listening");
 }
 
-pub fn app_key(s: &gio::Settings) -> String {
-    s.string("app-key").to_string()
-}
-
-pub fn user_key(s: &gio::Settings) -> String {
-    s.string("user-key").to_string()
+pub fn audd_token(s: &gio::Settings) -> String {
+    s.string("audd-token").to_string()
 }
 
 pub fn gate_sensitivity(s: &gio::Settings) -> f64 {
     s.double("gate-sensitivity")
-}
-
-pub fn min_score(s: &gio::Settings) -> f64 {
-    s.double("min-score")
 }
 
 pub fn dedup_cooldown_secs(s: &gio::Settings) -> i64 {
