@@ -1,0 +1,13 @@
+# fetched research pages (regenerable; the evidence JSONs in each run
+# state folder — url_evidence.json, rows_final.json, etc. — are kept)
+*.html
+*.pdf
+
+# python noise
+__pycache__/
+*.pyc
+
+# NOTE: add project-specific ignore rules as they surface (the source
+# project gitignores its byte-exact diff-engine calibration file, which
+# must never be committed). Keep generated-noise and proprietary
+# calibration artifacts out of history; keep evidence/state artifacts IN.

@@ -1,0 +1,13 @@
+# Third-party dependencies for the "Song Finder" project's
+# auxiliary tools. The project's core pipeline should stay stdlib-only
+# by design where possible (a convention, not an environment limit);
+# these packages serve the auxiliary tools only:
+#   python-docx  1.2.0  scripts/md_to_docx.py (report docx twins)
+# Add pins (e.g. openpyxl for xlsx work) through the same proposal-
+# first path as any other config change, with measured versions.
+# On a container rebuild, re-measure before trusting the pins:
+#   uv pip install --dry-run -r requirements.txt   (or pip's equivalent)
+# Bootstrap (installer-agnostic; uv is faster when present):
+#   uv pip install -r requirements.txt     # where uv is present
+#   pip install -r requirements.txt        # fallback
+python-docx==1.2.0
