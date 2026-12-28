@@ -27,7 +27,7 @@
 //! emitted from build.rs) because FuriOS ships the libpulse0 runtime
 //! without the libpulse-dev `.so` symlink. Runtime dependency: libpulse0.
 
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::os::raw::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -72,9 +72,11 @@ extern "C" {
     /// success, negative on failure. `length` is size_t.
     fn pa_simple_read(s: PaSimple, data: *mut c_void, length: usize, error: *mut i32) -> i32;
 
-    fn pa_simple_error(s: PaSimple, error: *mut i32) -> *const c_char;
-
-    fn pa_simple_disconnect(s: PaSimple);
+    /// Cleanup: frees the simple handle. NOTE: this FuriOS libpulse build
+    /// (17.0+furios0) exports pa_simple_free rather than upstream's
+    /// pa_simple_disconnect, and does not export pa_simple_error — hence
+    /// the numeric error codes surfaced from the read path.
+    fn pa_simple_free(s: PaSimple);
 }
 
 /// Handle to a running capture. stop() signals the read loop and joins it.
@@ -197,15 +199,9 @@ fn run_loop(
             )
         };
         if n < 0 {
-            let msg = unsafe {
-                let p = pa_simple_error(s, &mut error);
-                if p.is_null() {
-                    format!("pulse error {error}")
-                } else {
-                    CStr::from_ptr(p).to_string_lossy().into_owned()
-                }
-            };
-            log::error!("pulse capture: pa_simple_read failed: {msg}");
+            // This libpulse build does not export pa_simple_error, so
+            // surface the numeric pulse error code.
+            log::error!("pulse capture: pa_simple_read failed (pulse error {error})");
             break;
         }
         // pa_simple_read is all-or-nothing (blocks until the full buffer is
@@ -238,7 +234,7 @@ fn run_loop(
     }
 
     unsafe {
-        pa_simple_disconnect(s);
+        pa_simple_free(s);
     }
     log::info!("pulse capture: read loop exited after {buffers} buffers");
 }
