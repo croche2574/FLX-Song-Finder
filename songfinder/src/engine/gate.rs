@@ -63,7 +63,15 @@ impl GateConfig {
     /// lower RMS threshold (quieter music triggers identification).
     pub fn from_sensitivity(sens: f64, ring_secs: u32) -> Self {
         let sens = (sens.clamp(0.0, 1.0)) as f32;
-        let music_thr = 0.30 + (0.08 - 0.30) * sens;
+        // Calibrated for this device's low-output mic path WITH FEATURE_GAIN=20
+        // applied (measured on the FLX1: listening-distance music lands at
+        // amplified RMS ~0.02-0.16, ambient ~0.02-0.05). The old mapping
+        // (music_thr 0.08-0.30) assumed a normal-gain mic and never let this
+        // mic's music past the energy gate. Sensitivity still maps 0..1 ->
+        // less/more sensitive. Ambient is rejected by the structure heuristic
+        // (entropy < 0.92), NOT by these level thresholds — music entropy is
+        // ~0.85, room noise ~0.95+ — so lowering the level gate is safe.
+        let music_thr = 0.06 + (0.02 - 0.06) * sens;
         GateConfig {
             music_threshold: music_thr,
             silence_threshold: music_thr * 0.35,
