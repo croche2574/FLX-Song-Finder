@@ -372,11 +372,8 @@ impl Gate {
         if self.frame_idx % 43 == 0 {
             log::info!(
                 "gate: rms={rms:.4} score={score:.3} music_run={:.2}s state={:?} structure={structure:.2}",
-                rms,
-                score,
                 self.music_run,
-                self.state,
-                structure
+                self.state
             );
         }
 
