@@ -50,6 +50,8 @@ impl CaptureHandle {
 struct CaptureState {
     format: AudioInfoRaw,
     chunk_tx: mpsc::Sender<Vec<i16>>,
+    /// Audio buffers received so far (diagnostic heartbeat).
+    buffers: u64,
 }
 
 /// Start microphone capture. Returns Err if PipeWire is unavailable or the
@@ -114,6 +116,7 @@ fn run_loop(
             .add_local_listener_with_user_data(CaptureState {
                 format: AudioInfoRaw::default(),
                 chunk_tx,
+                buffers: 0,
             })
             .param_changed(|_stream, state, id, param| {
                 let Some(param) = param else {
@@ -153,6 +156,14 @@ fn run_loop(
                 let data = &mut datas[0];
                 // chunk().size() is the VALID byte count (may be < allocated).
                 let byte_len = data.chunk().size() as usize;
+                state.buffers += 1;
+                if state.buffers == 1 || state.buffers % 2000 == 0 {
+                    log::info!(
+                        "PipeWire capture: buffer #{} ({} bytes)",
+                        state.buffers,
+                        byte_len
+                    );
+                }
                 let sample_count = byte_len / 2; // S16LE = 2 bytes/sample
                 if let Some(raw) = data.data() {
                     let frames = sample_count / channels;
@@ -201,14 +212,20 @@ fn run_loop(
         // Connect as INPUT (we consume from the default source):
         // AUTOCONNECT (session manager wires the mic), MAP_BUFFERS (CPU
         // access), RT_PROCESS (realtime data thread).
-        stream.connect(
+        if let Err(e) = stream.connect(
             Direction::Input,
             None,
             pw::stream::StreamFlags::AUTOCONNECT
                 | pw::stream::StreamFlags::MAP_BUFFERS
                 | pw::stream::StreamFlags::RT_PROCESS,
             &mut params,
-        )?;
+        ) {
+            log::error!("PipeWire capture: stream.connect failed: {e}");
+            return Err(e);
+        }
+        log::info!(
+            "PipeWire capture: connect requested (AUTOCONNECT); awaiting link + format negotiation"
+        );
 
         let _ = init_tx.send(Ok(()));
         // `_listener`, `stream`, `_quit_guard`, `core` stay owned here for

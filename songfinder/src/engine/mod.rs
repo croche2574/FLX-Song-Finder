@@ -99,16 +99,23 @@ pub fn spawn_supervisor(
             Ok(EngineCmd::Listen(true)) => {
                 if pipeline.is_none() {
                     match start_pipeline(&sink, &params) {
-                        Ok(p) => pipeline = Some(p),
-                        Err(e) => sink.emit(EngineEvent::Status(format!(
-                            "Could not start capture: {e}"
-                        ))),
+                        Ok(p) => {
+                            log::info!("engine: pipeline started");
+                            pipeline = Some(p);
+                        }
+                        Err(e) => {
+                            log::error!("engine: pipeline start failed: {e}");
+                            sink.emit(EngineEvent::Status(format!(
+                                "Could not start capture: {e}"
+                            )));
+                        }
                     }
                 }
             }
             Ok(EngineCmd::Listen(false)) => {
                 if let Some(p) = pipeline.take() {
                     p.stop();
+                    log::info!("engine: pipeline stopped");
                     sink.emit(EngineEvent::Status("Stopped.".into()));
                 }
             }
