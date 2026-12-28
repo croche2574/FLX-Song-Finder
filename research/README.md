@@ -13,6 +13,7 @@ verified there before they are relied on.
 | `detection-strategies.md` | How to detect music / song changes without constant recording: option matrix, power analysis, the recommended staged design, clip-retention policy |
 | `phosh-integration.md` | Quick-settings toggle (Phosh plugin system), the GSettings contract, notifications, autostart, packaging on FuriOS |
 | `probe-results.md` | Empirical Chromaprint probe (feed semantics, rate sensitivity, fpcalc equivalence) — run 2026-12-28 |
+| `on-device-test-plan.md` | Phased first-run validation on a real FLX phone: toolchain (rustup — trixie's apt rustc is too old), build, keys, toggle contract, recognition pipeline, hardware behavior, QS plugin finalization |
 
 ## Method
 
