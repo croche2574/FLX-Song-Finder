@@ -30,11 +30,26 @@ evidence for it.
 - `AGENT_GUIDE.md` / `USER_GUIDE.md` — the guides (for the agent /
   for you). `PROPOSAL_FORMAT.md` — the standard format for all
   proposals.
+- `research/` — the evidence base: cited, dated findings per topic
+  (device target, AcoustID API, detection strategies, Phosh
+  integration, empirical probes). Start at `research/README.md`;
+  it also lists the open questions that need a real phone.
+- `songfinder/` — the app itself (Rust + GTK4/libadwaita). The root
+  `README.md` maps each requirement to where it's addressed.
+- `packaging/` — `install.sh` (per-user dev install for a Phosh
+  phone) and `phosh-plugin/` (the quick-settings toggle, template).
 - (the project's working folders — outputs, run state, scripts — are
   documented in AGENT_GUIDE.md §1 as they are built.)
 
 ## Commands that work
 
+- `Build the app` — `cd songfinder && cargo check` (compile gate; the
+  full dependency tree — GTK4, libadwaita, PipeWire, bundled SQLite —
+  makes the first check slow). `cargo build --release` for a binary.
+- `Read the research` — `research/README.md` indexes the findings;
+  every design decision traces to one.
+- `Install on the phone (dev)` — `./packaging/install.sh` on a Phosh
+  device (builds, installs binary + GSettings schema + autostart).
 - `Run a structural review` — an operational command: an audit of the
   project's code, prompts, and guides for stale artifacts and gaps
   (scope it with "… of X", e.g. "… of the reports system"; default =

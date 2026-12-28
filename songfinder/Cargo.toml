@@ -1,0 +1,53 @@
+[package]
+name = "song-finder"
+version = "0.1.0"
+edition = "2021"
+description = "Ambient song recognition for Phosh (FuriLabs FLX phones) using AcoustID"
+license = "MIT"
+
+[dependencies]
+# UI: GTK4 + libadwaita (Phosh-native). The GTK4 bindings crate is `gtk4`
+# (NOT `gtk` — that's the legacy GTK3 lineage). libadwaita-rs 0.9.x pairs
+# with gtk4 0.11.x. The `v1_6` feature exposes the libadwaita <= 1.6 API
+# surface (EntryRow, SpinRow, ToolbarView, PreferencesPage, ...); adjust to
+# the libadwaita version on the target phone (FuriOS ≈ Debian trixie).
+gtk4 = "0.11"
+libadwaita = { version = "0.9", features = ["v1_6"] }
+
+# Audio capture: PipeWire (Phosh's audio system). Objects are !Send; the
+# capture module owns them on a dedicated thread (see engine/capture.rs).
+pipewire = "0.10"
+
+# Fingerprinting: libchromaprint via hand-rolled FFI (src/engine/fingerprint.rs).
+# NOT the chromaprint-sys-next crate: its latest release (1.6.0) has a broken
+# build.rs (E0384, kissfft branch) and cannot build. Runtime dependency:
+# libchromaprint (Debian: libchromaprint1) — must be in the package Depends.
+# Probe-verified against fpcalc 2026-12-28: research/probe-results.md.
+# (Build needs: libchromaprint dev headers — Debian: libchromaprint-dev.)
+
+# Gate spectral features (stage-2 music detection). See research/detection-strategies.md.
+rustfft = "6"
+
+# Persistence: identified tracks, pending-lookup queue, fingerprint dedup.
+# `bundled` compiles SQLite from source — no system dep.
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# AcoustID web service client (blocking HTTP on a dedicated thread;
+# rustls — no OpenSSL dep). See research/acoustid-api.md.
+ureq = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Now-playing notification (libnotify D-Bus). See research/phosh-integration.md.
+notify-rust = "4"
+
+# Timestamps in the identified-tracks list.
+chrono = "0.4"
+
+log = "0.4"
+env_logger = "0.11"
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1

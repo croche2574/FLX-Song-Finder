@@ -7,6 +7,10 @@
 __pycache__/
 *.pyc
 
+# Rust (songfinder crate) — target/ is regenerable; Cargo.lock IS committed
+# (application crate: reproducible builds).
+songfinder/target/
+
 # NOTE: add project-specific ignore rules as they surface (the source
 # project gitignores its byte-exact diff-engine calibration file, which
 # must never be committed). Keep generated-noise and proprietary

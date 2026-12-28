@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Song Finder
+Comment=Toggle Song Finder music recognition
+Types=quick-setting;
+X-Phosh-Plugin=quick-setting;
+Icon=audio-x-generic-symbolic

@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Song Finder settings — the contract between the app, the in-app UI, and
+  the Phosh quick-settings plugin (packaging/phosh-plugin/).
+
+  `listening` is THE toggle: the quick-settings tile flips it, the in-app
+  switch flips it, and the engine starts/stops on change. It persists, so
+  flipping it while the app is not running still takes effect at next start.
+
+  Install: copy to /usr/share/glib-2.0/schemas/ and run
+  glib-compile-schemas (see packaging/install.sh). For dev runs from the
+  source tree: GSETTINGS_SCHEMA_DIR=songfinder/data glib-compile-schemas
+  songfinder/data first.
+-->
+<schemalist>
+  <schema id="org.songfinder.SongFinder" path="/org/songfinder/SongFinder/">
+
+    <key name="listening" type="b">
+      <default>false</default>
+      <summary>Listen for music</summary>
+      <description>Master toggle. When true, the engine captures from the
+      microphone, runs the music gate, and identifies tracks via AcoustID.
+      Driven by the Phosh quick-settings tile and the in-app switch.</description>
+    </key>
+
+    <key name="app-key" type="s">
+      <default>''</default>
+      <summary>AcoustID application key</summary>
+      <description>Developer key registered at https://acoustid.org/new-application.
+      Sent as the Acoustid-App-Key header.</description>
+    </key>
+
+    <key name="user-key" type="s">
+      <default>''</default>
+      <summary>AcoustID user key</summary>
+      <description>End-user key from https://acoustid.org/api-key. Required for
+      lookups since 2027-01-01 (AcoustID error 21). Sent as the
+      Acoustid-User-Key header. Never hardcode this.</description>
+    </key>
+
+    <key name="gate-sensitivity" type="d">
+      <default>0.5</default>
+      <range min="0.0" max="1.0"/>
+      <summary>Music-gate sensitivity</summary>
+      <description>0..1. Higher triggers identification on quieter/less
+      obvious music (more false triggers, more API calls).</description>
+    </key>
+
+    <key name="min-score" type="d">
+      <default>0.8</default>
+      <range min="0.0" max="1.0"/>
+      <summary>Minimum match score</summary>
+      <description>Lowest AcoustID score recorded as an identification. Mic
+      captures score lower than clean file rips; tune on-device.</description>
+    </key>
+
+    <key name="dedup-cooldown-secs" type="i">
+      <default>21600</default>
+      <range min="0" max="604800"/>
+      <summary>Fingerprint dedup cooldown (seconds)</summary>
+      <description>Skip a lookup for a fingerprint seen within this window
+      (default 6 h). Saves battery and AcoustID rate-limit budget.</description>
+    </key>
+
+    <key name="capture-source" type="s">
+      <default>'mic'</default>
+      <summary>Audio source</summary>
+      <description>'mic' (default; hardware microphone). 'playback' is
+      reserved for the optional PipeWire sink-monitor mode
+      (research/detection-strategies.md option 4).</description>
+    </key>
+
+    <key name="ring-secs" type="i">
+      <default>45</default>
+      <range min="10" max="120"/>
+      <summary>RAM ring length (seconds)</summary>
+      <description>How much recent audio is kept in memory for onset capture.
+      Audio is NEVER written to disk; the ring is continuously overwritten
+      (retention policy: research/detection-strategies.md).</description>
+    </key>
+
+  </schema>
+</schemalist>

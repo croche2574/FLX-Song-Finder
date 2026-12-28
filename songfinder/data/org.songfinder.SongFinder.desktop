@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Song Finder
+Comment=Recognize songs playing nearby (AcoustID)
+Exec=song-finder
+Icon=audio-x-generic
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;
+# Autostart: the app must be running to watch the quick-settings toggle.
+X-GNOME-Autostart-enabled=true
+# Phosh app drawer form factor
+X-Purism-FormFactor=Workstation;Mobile;

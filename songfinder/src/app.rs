@@ -1,0 +1,337 @@
+//! UI — GTK4 + libadwaita, Phosh-native.
+//!
+//! One window: the listening switch (bound to the GSettings key the
+//! quick-settings plugin also drives), a status/current-song card, the
+//! identified-tracks list (newest first, with time/date per entry), and a
+//! settings window for the AcoustID keys + detection tuning.
+//!
+//! Threading: the glib channel receiver is attached to the main context;
+//! engine threads emit EngineEvent through the sender. All UI mutation and
+//! notification handling happen on the main thread.
+
+use crate::engine::{self, EngineCmd, EngineEvent, EngineParams, EventSink, LookupConfig};
+use crate::{notify::Notifier, settings, store};
+use libadwaita::prelude::*;
+use gtk4::gio;
+use gtk4::glib;
+use std::sync::atomic::AtomicBool;
+use std::sync::{mpsc, Arc, Mutex};
+
+pub fn run(online: Arc<AtomicBool>) {
+    let application = libadwaita::Application::builder()
+        .application_id("org.songfinder.SongFinder")
+        .build();
+    application.connect_activate(move |app| build_ui(app, online.clone()));
+    application.run();
+}
+
+fn build_ui(app: &libadwaita::Application, online: Arc<AtomicBool>) {
+    let settings = settings::load();
+    let store = store::Store::open(store::default_path()).expect("open store");
+
+    // ---- engine plumbing -------------------------------------------------
+    // glib 0.22 has no channel type; engine threads post to a std channel
+    // and the main loop drains it on a 150 ms timeout (see below).
+    let (event_tx, event_rx) = mpsc::channel::<EngineEvent>();
+    let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>();
+
+    let sink = EventSink::new(Arc::new(move |ev: EngineEvent| {
+        let _ = event_tx.send(ev);
+    }));
+
+    let params = Arc::new(Mutex::new(EngineParams {
+        gate_sensitivity: settings::gate_sensitivity(&settings),
+        ring_secs: settings::ring_secs(&settings),
+        dedup_cooldown_secs: settings::dedup_cooldown_secs(&settings),
+    }));
+    let lookup_cfg = Arc::new(Mutex::new(LookupConfig::from_settings(&settings)));
+
+    {
+        // Supervisor: owns the capture/analysis pipeline lifetime.
+        let sink = sink.clone();
+        let params = params.clone();
+        std::thread::spawn(move || engine::spawn_supervisor(cmd_rx, sink, params));
+    }
+    // Lookup worker: lives for the app's whole lifetime, drains the queue
+    // when online.
+    engine::spawn_lookup_worker(online, sink.clone(), lookup_cfg.clone());
+
+    // React to ANY change of the settings (in-app switch, quick-settings
+    // plugin tile, or another process): restart/stop the engine and refresh
+    // the worker config. gio 0.22: connect_changed(detail, |settings, key|).
+    settings.connect_changed(None, {
+        let cmd_tx = cmd_tx.clone();
+        let params = params.clone();
+        let lookup_cfg = lookup_cfg.clone();
+        move |s: &gio::Settings, _key: &str| {
+            let _ = cmd_tx.send(EngineCmd::Listen(s.boolean("listening")));
+            {
+                let mut p = params.lock().expect("params lock");
+                p.gate_sensitivity = s.double("gate-sensitivity");
+                p.ring_secs = s.int("ring-secs") as u32;
+                p.dedup_cooldown_secs = s.int("dedup-cooldown-secs") as i64;
+            }
+            {
+                let mut c = lookup_cfg.lock().expect("lookup cfg lock");
+                c.app_key = s.string("app-key").to_string();
+                c.user_key = s.string("user-key").to_string();
+                c.min_score = s.double("min-score");
+            }
+        }
+    });
+
+    // ---- window ----------------------------------------------------------
+    let window = libadwaita::ApplicationWindow::builder()
+        .application(app)
+        .title("Song Finder")
+        .default_width(420)
+        .default_height(720)
+        .build();
+
+    let toolbar = libadwaita::ToolbarView::new();
+    let header = libadwaita::HeaderBar::new();
+    let settings_btn = gtk4::Button::builder()
+        .icon_name("open-menu-symbolic")
+        .tooltip_text("Settings")
+        .build();
+    header.pack_end(&settings_btn);
+    toolbar.add_top_bar(&header);
+
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+    root.set_margin_top(18);
+    root.set_margin_bottom(12);
+    root.set_margin_start(18);
+    root.set_margin_end(18);
+
+    // Listening toggle row — bound to the same GSettings key the
+    // quick-settings plugin flips (two-way bind).
+    let toggle_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    let toggle_label = gtk4::Label::new(Some("Listen for music"));
+    toggle_label.set_halign(gtk4::Align::Start);
+    toggle_label.set_hexpand(true);
+    let switch = gtk4::Switch::new();
+    // gio 0.22: bind(key, object, property) -> BindingBuilder -> build().
+    settings.bind("listening", &switch, "active").build();
+    toggle_row.append(&toggle_label);
+    toggle_row.append(&switch);
+
+    // Status / current-song card.
+    let status_label = gtk4::Label::new(Some("Starting…"));
+    status_label.set_wrap(true);
+    status_label.set_justify(gtk4::Justification::Center);
+    status_label.add_css_class("title-2");
+
+    // Identified-tracks list (newest first).
+    let scroller = gtk4::ScrolledWindow::new();
+    scroller.set_vexpand(true);
+    let list = gtk4::ListBox::new();
+    list.add_css_class("boxed-list");
+    scroller.set_child(Some(&list));
+
+    root.append(&toggle_row);
+    root.append(&status_label);
+    root.append(&scroller);
+    toolbar.set_content(Some(&root));
+    window.set_content(Some(&toolbar));
+
+    // Settings window (AcoustID keys + detection tuning).
+    let settings_window = build_settings_window(&settings, &lookup_cfg, &params);
+    settings_btn.connect_clicked(move |_| settings_window.present());
+
+    // ---- initial state (must run BEFORE the drain closure below takes
+    // ownership of the widgets) --------------------------------------------
+    let notifier = Arc::new(Mutex::new(Notifier::new()));
+    // list_identified returns newest-first; prepend each (oldest first) so
+    // the list ends up newest-on-top.
+    for t in store.list_identified(200).into_iter().rev() {
+        add_track_row(&list, &t);
+    }
+    if settings::listening(&settings) {
+        let _ = cmd_tx.send(EngineCmd::Listen(true));
+        notifier.lock().expect("notifier").update_now_playing("Listening for music…");
+    } else {
+        status_label.set_text("Song Finder is off — flip the switch or the quick-settings tile.");
+    }
+
+    // ---- event handling (main thread) -----------------------------------
+    // Drained on the main loop by the 150 ms timeout (glib 0.22 has no
+    // channel type). The notifier sits behind Arc<Mutex> so the closure
+    // stays an Fn.
+    let mut event_rx = event_rx;
+    glib::timeout_add_local(std::time::Duration::from_millis(150), move || {
+        while let Ok(ev) = event_rx.try_recv() {
+            match ev {
+                EngineEvent::Status(s) => status_label.set_text(&s),
+                EngineEvent::Note(s) => status_label.set_text(&s),
+                EngineEvent::TrackIdentified(t) => {
+                    let album = t
+                        .album
+                        .as_deref()
+                        .map(|a| format!(" — {a}"))
+                        .unwrap_or_default();
+                    status_label.set_text(&format!("♪ {} — {}{}", t.title, t.artist, album));
+                    notifier
+                        .lock()
+                        .expect("notifier")
+                        .update_now_playing(&format!(
+                            "Now playing: {} — {}{}",
+                            t.title, t.artist, album
+                        ));
+                    add_track_row(&list, &t);
+                }
+                EngineEvent::MicSilence => {
+                    status_label
+                        .set_text("Microphone seems muted — check the hardware mic switch");
+                    notifier
+                        .lock()
+                        .expect("notifier")
+                        .warn("Song Finder: microphone switch appears to be OFF");
+                }
+            }
+        }
+        glib::ControlFlow::Continue
+    });
+
+    window.present();
+}
+
+fn add_track_row(list: &gtk4::ListBox, t: &store::IdentifiedTrack) {
+    let row = gtk4::ListBoxRow::new();
+    let box_ = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    box_.set_margin_top(8);
+    box_.set_margin_bottom(8);
+    box_.set_margin_start(12);
+    box_.set_margin_end(12);
+
+    let title = gtk4::Label::new(Some(&format!("{} — {}", t.title, t.artist)));
+    title.set_halign(gtk4::Align::Start);
+    title.set_wrap(true);
+    title.add_css_class("heading");
+
+    let meta = gtk4::Label::new(Some(&format_meta(t)));
+    meta.set_halign(gtk4::Align::Start);
+    meta.add_css_class("dim-label");
+    meta.add_css_class("caption");
+
+    box_.append(&title);
+    box_.append(&meta);
+    row.set_child(Some(&box_));
+    list.prepend(&row); // newest on top
+}
+
+fn format_meta(t: &store::IdentifiedTrack) -> String {
+    // chrono 0.4.46: DateTime::from_timestamp(secs, nsecs) -> Option<DateTime<Utc>>.
+    let when = chrono::DateTime::from_timestamp(t.ts, 0)
+        .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| t.ts.to_string());
+    match &t.album {
+        Some(a) => format!("{a} • {when} • {:.0}% match", t.score * 100.0),
+        None => format!("{when} • {:.0}% match", t.score * 100.0),
+    }
+}
+
+fn build_settings_window(
+    settings: &gio::Settings,
+    lookup_cfg: &Arc<Mutex<LookupConfig>>,
+    params: &Arc<Mutex<EngineParams>>,
+) -> libadwaita::PreferencesWindow {
+    let window = libadwaita::PreferencesWindow::new();
+    window.set_title(Some("Song Finder Settings"));
+
+    // --- AcoustID group (window.add takes a PreferencesPage, so groups are
+    // wrapped in pages). ---
+    let acoustid_group = libadwaita::PreferencesGroup::new();
+    acoustid_group.set_title("AcoustID");
+    acoustid_group.set_description(Some(
+        "Application key: register at acoustid.org/new-application. \
+         User key: from acoustid.org/api-key (required for lookups since 2027-01-01).",
+    ));
+
+    // EntryRow: no builder chain in this binding generation — set the
+    // "title"/"text" properties via the generic glib property API. Use
+    // connect_notify_LOCAL (no Send/Sync bound — UI-thread only), so the
+    // closure may capture the settings object.
+    let app_key_row = libadwaita::EntryRow::new();
+    app_key_row.set_property("title", "Application key");
+    app_key_row.set_property("text", settings::app_key(settings).as_str());
+    app_key_row.connect_notify_local(Some("text"), {
+        let settings = settings.clone();
+        let lookup_cfg = lookup_cfg.clone();
+        move |row: &libadwaita::EntryRow, _| {
+            let t: glib::GString = row.property("text");
+            let _ = settings.set_string("app-key", t.as_str());
+            lookup_cfg.lock().expect("cfg lock").app_key = t.to_string();
+        }
+    });
+    let user_key_row = libadwaita::EntryRow::new();
+    user_key_row.set_property("title", "User key");
+    user_key_row.set_property("text", settings::user_key(settings).as_str());
+    user_key_row.connect_notify_local(Some("text"), {
+        let settings = settings.clone();
+        let lookup_cfg = lookup_cfg.clone();
+        move |row: &libadwaita::EntryRow, _| {
+            let t: glib::GString = row.property("text");
+            let _ = settings.set_string("user-key", t.as_str());
+            lookup_cfg.lock().expect("cfg lock").user_key = t.to_string();
+        }
+    });
+
+    acoustid_group.add(&app_key_row);
+    acoustid_group.add(&user_key_row);
+    let acoustid_page = libadwaita::PreferencesPage::new();
+    acoustid_page.add(&acoustid_group);
+    window.add(&acoustid_page);
+
+    // --- Detection group ---
+    let detection_group = libadwaita::PreferencesGroup::new();
+    detection_group.set_title("Detection");
+
+    // SpinRow::new(adjustment, climb_rate, digits) — 3 args (C API shape).
+    let min_adj = gtk4::Adjustment::new(
+        settings::min_score(settings),
+        0.0,
+        1.0,
+        0.05,
+        0.1,
+        1.0,
+    );
+    let min_score_row = libadwaita::SpinRow::new(Some(&min_adj), 0.1, 2);
+    min_score_row.set_title("Minimum match score");
+    min_score_row.connect_notify_local(Some("value"), {
+        let settings = settings.clone();
+        let lookup_cfg = lookup_cfg.clone();
+        move |row: &libadwaita::SpinRow, _| {
+            let v = row.value();
+            let _ = settings.set_double("min-score", v);
+            lookup_cfg.lock().expect("cfg lock").min_score = v;
+        }
+    });
+
+    let sens_adj = gtk4::Adjustment::new(
+        settings::gate_sensitivity(settings),
+        0.0,
+        1.0,
+        0.05,
+        0.1,
+        1.0,
+    );
+    let sensitivity_row = libadwaita::SpinRow::new(Some(&sens_adj), 0.1, 2);
+    sensitivity_row.set_title("Gate sensitivity");
+    sensitivity_row.connect_notify_local(Some("value"), {
+        let settings = settings.clone();
+        let params = params.clone();
+        move |row: &libadwaita::SpinRow, _| {
+            let v = row.value();
+            let _ = settings.set_double("gate-sensitivity", v);
+            params.lock().expect("params lock").gate_sensitivity = v;
+        }
+    });
+
+    detection_group.add(&min_score_row);
+    detection_group.add(&sensitivity_row);
+    let detection_page = libadwaita::PreferencesPage::new();
+    detection_page.add(&detection_group);
+    window.add(&detection_page);
+
+    window
+}

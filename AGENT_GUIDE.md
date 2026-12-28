@@ -54,14 +54,27 @@ song-finder/
 │   └── reports-daily-append-prompt.txt the self-contained prompt of the daily
 │                                       reports cron job (keep in sync with the
 │                                       live job via cronjob_manage)
-└── (project working system)            the project's own working material —
-                                        prompts, run guide, scripts, run state,
-                                        outputs. Build it as the project needs;
-                                        the source project's refresh/ folder is
-                                        the reference pattern:
-                                        - working prompts + a run guide
-                                        - one dated state folder per run
-                                        - dated outputs, one per run, never overwrite
+├── research/                           the evidence base: one cited, dated
+│                                       topic per file (device target, AcoustID
+│                                       API, detection strategies, Phosh
+│                                       integration, empirical probes); index:
+│                                       research/README.md
+├── songfinder/                         the app: Rust + GTK4/libadwaita cargo
+│   │                                   crate (requirements→design map:
+│   │                                   root README.md)
+│   ├── Cargo.toml, Cargo.lock         lockfile committed (application crate)
+│   ├── data/                           GSettings schema (the toggle contract)
+│   │                                   + .desktop entry
+│   └── src/                            main.rs, app.rs (UI), settings.rs,
+│                                       store.rs, notify.rs, netwatch.rs,
+│                                       acoustid/ (web service client),
+│                                       engine/ (capture, gate, fingerprint)
+└── packaging/
+    ├── install.sh                      per-user dev install (build + schema
+    │                                   + autostart)
+    └── phosh-plugin/                   quick-settings toggle plugin
+                                        (TEMPLATE — finalize against the
+                                        device's Phosh version)
 ```
 
 | File | Role |
@@ -71,16 +84,54 @@ song-finder/
 | `PROPOSAL_FORMAT.md` | The normative format standard for ALL proposal files. Operational guides carry condensed copies that defer to it on conflict. Existing files are not reformatted when the standard changes; it binds new files from adoption forward. |
 | `reports/` | Operator-facing reports: the living reports (markdown-only, appended daily — one commit per day, performed by the `reports-daily-append-song-finder` Hermes cron job) plus `dated-reports/` (generated stretch-of-time reports, md + docx twin). Governed by `reports/REPORTS_GUIDE.md`. |
 | `scripts/md_to_docx.py` | Report docx converter; owner doc REPORTS_GUIDE §8. Deps pinned in `requirements.txt`. |
+| `research/` | The evidence base behind the design: cited, dated findings per topic (device target, AcoustID API constraints, detection strategies, Phosh integration, empirical probes). Design decisions trace to a named finding; index: `research/README.md` (incl. open on-device questions). |
+| `songfinder/` | The app itself: Rust cargo crate (GTK4/libadwaita UI, PipeWire capture, music gate, Chromaprint fingerprints via hand-rolled FFI, AcoustID client, SQLite store, libnotify notifier). Compile gate: `cd songfinder && cargo check`. Root `README.md` maps requirements → design. |
+| `packaging/` | Install + integration: `install.sh` (per-user dev install: binary, GSettings schema, autostart), `phosh-plugin/` (quick-settings toggle plugin TEMPLATE — finalize against the device's Phosh version). |
 | `AGENT_GUIDE.md` | This file. Keep it current when the project or rules change. |
 | `USER_GUIDE.md` | Operator quick-start at the project root. **Rule: whenever functionality is added or changed, update USER_GUIDE.md in the same change** — a new mode, queue, script, prompt section, or guide. |
 
 **Current state (2026-12-28):** project instantiated from the
-New Project Template. The working system (prompts, run guide, scripts,
-run state, outputs) does not exist yet — build it as the project
-takes shape, and replace this block with dated current-state entries
-as work lands. Pattern: one `**Current state (YYYY-MM-DD):**` block
-per significant change; never rewrite an old block (history is never
-rewritten — append a new one).
+New Project Template. Same day, the app project was scaffolded:
+
+- `research/` — five cited topic docs. Key findings: AcoustID matches ONLY
+  from a track's start (server index covers a ~15 s window near the
+  beginning; snippet lookups fail — chromaprint issue #146), which forces
+  the onset-capture design; AcoustID user keys are REQUIRED for lookups
+  from 2027-01-01 (error 21) and the service is rate-limited (~3 req/s,
+  429 → backoff); the FLX line has no accessible DSP path (kernel
+  4.19/Halium) → the music gate runs on application cores and must be
+  cheap (staged-gate design per Google's "Now Playing" architecture).
+- `songfinder/` — full crate scaffold: PipeWire capture → music gate
+  (RMS/ZCR/spectral + hysteresis, onset & song-change detection) → RAM ring
+  (audio never on disk) → Chromaprint fingerprint → dedup → SQLite pending
+  queue → connectivity-gated AcoustID lookup worker; GSettings toggle
+  contract (`org.songfinder.SongFinder.listening`); libadwaita UI; libnotify
+  now-playing notification.
+- `research/probe-results.md` — empirical probe (2026-12-28): hand-rolled
+  libchromaprint FFI reproduces fpcalc fingerprints byte-for-byte; feed size
+  = sample count; rate-sensitivity rules. `chromaprint-sys-next` rejected
+  (latest release has a broken build.rs).
+- `packaging/` — `install.sh` (per-user dev install) + quick-settings plugin
+  TEMPLATE (Phosh's official plugin system; finalize against the device's
+  Phosh version).
+- Reports cron job `reports-daily-append-song-finder` (id cf9ed11a08f3) live.
+- **Compile gate PASSED (2026-12-28)**: `cargo check` is clean against the
+  sandbox's real stack (GTK4 4.18.6, libadwaita 1.7.6, PipeWire 1.4.2,
+  libchromaprint 1.5.1, bundled SQLite; rustc 1.101). Notes: crate names
+  settled the hard way — GTK4 bindings are `gtk4` (NOT `gtk`, the GTK3
+  legacy) and libadwaita-rs is `libadwaita` with a `v1_6` feature gate;
+  gio 0.22 APIs differ from the classic generation (trait-based Settings
+  accessors via the gio prelude, `bind(...).build()`,
+  `connect_changed(None, |s, key|)`, `NetworkMonitor::default()` +
+  `NetworkConnectivity`, NO channel type → std mpsc + `timeout_add_local`
+  drain, `connect_notify_local` for UI-thread closures). 11 benign
+  warnings remain (libadwaita "Since 1.6" deprecation notices for
+  PreferencesWindow::new/add — still functional; dead-code warnings for
+  intentional scaffold surface).
+- NOT yet verified: anything requiring a Phosh device — runtime behavior,
+  gate thresholds, battery drain, quick-settings plugin build, mic
+  kill-switch behavior, notification replacement semantics on Phosh.
+  On-device verification items: `research/README.md`.
 
 ## 2. Environment constraints
 
