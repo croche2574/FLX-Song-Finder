@@ -1,75 +1,116 @@
-//! PipeWire microphone capture (Phosh's audio system).
+//! Microphone capture via the PulseAudio simple API (libpulse-simple).
 //!
-//! Threading/ownership model (verified reference: the Handy app's
-//! pipewire_recorder.rs, pipewire crate 0.10 — the pw MainLoop/Context/
-//! Core/Stream objects are !Send, so ALL of them live on ONE dedicated
-//! thread; only channel endpoints cross threads):
+//! Why pulse and not raw PipeWire: on Droidian/Halium (FuriOS) the mic is
+//! the pulse source `audio-manager-input` (the HAL audio bridge), and
+//! pipewire-pulse routes PULSE clients to the default source
+//! automatically. Raw PipeWire streams using AUTOCONNECT rely on a
+//! "default node" that Droidian's minimal PipeWire (no wireplumber /
+//! session manager) never sets, so they connect but never link. Verified
+//! on the FLX1 (2026-12-28): a raw-PipeWire AUTOCONNECT stream connected
+//! cleanly yet produced zero buffers while the mic source stayed SUSPENDED
+//! — meanwhile `parec` (pulse) recorded real audio fine, and so does
+//! telephony (furios-phosh-phone rides the same audio-manager path).
 //!
-//!   - this thread builds MainLoop -> Context -> Core -> Stream and blocks
-//!     in mainloop.run() until quit;
-//!   - the RT process callback downmixes to mono S16 and pushes Vec<i16>
-//!     into an mpsc channel drained by the analysis thread;
-//!   - a pw::channel sender wakes the loop to quit on stop.
+//! Threading: pa_simple is a blocking C API, so the whole capture lives on
+//! ONE dedicated thread: pa_simple_new, then a blocking pa_simple_read loop
+//! that downmixes stereo -> mono S16 and pushes Vec<i16> into an mpsc
+//! channel drained by the analysis thread. Stop = set an AtomicBool quit
+//! flag; the read loop checks it after every buffer (~23 ms) and tears
+//! down (pa_simple_read blocks until a full buffer arrives — pulse keeps a
+//! record stream fed continuously, silence included).
 //!
-//! Format: we negotiate S16LE at 44.1 kHz (Chromaprint's reference input
-//! format — research/acoustid-api.md); PipeWire's adapter resamples from
-//! the graph rate, and channels are downmixed here.
+//! Format: S16LE at 44.1 kHz (Chromaprint's reference input format —
+//! research/acoustid-api.md); pipewire-pulse resamples from the graph rate
+//! (48 kHz) and channels are downmixed here.
+//!
+//! Linking: libpulse-simple is linked BY SONAME (`-l:libpulse-simple.so.0`,
+//! emitted from build.rs) because FuriOS ships the libpulse0 runtime
+//! without the libpulse-dev `.so` symlink. Runtime dependency: libpulse0.
 
-use pipewire as pw;
-use pw::{properties::properties, spa};
-use spa::param::audio::{AudioFormat, AudioInfoRaw};
-use spa::param::format::{MediaSubtype, MediaType};
-use spa::param::format_utils;
-use spa::param::ParamType;
-use spa::pod::{serialize::PodSerializer, Object, Pod, Value};
-use spa::utils::{Direction, SpaTypes};
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::Arc;
 
 pub const CAPTURE_RATE: u32 = 44_100;
 
-/// Handle to a running capture. Dropping/stopping it tears the pipeline
-/// down cleanly (quit the pw loop, join the thread).
+// --- libpulse-simple FFI (hand-rolled; see module docs) -----------------
+
+/// pa_sample_format_t (pulseaudio/sample.h) — the enumerator value IS the
+/// constant: U8=0, ALAW=1, ULAW=2, S16NE=3, S16LE=4, S32NE=5, ...
+const PA_SAMPLE_S16LE: i32 = 4;
+/// pa_stream_direction_t (pulseaudio/def.h): PLAYBACK=0, RECORD=1, ...
+const PA_STREAM_RECORD: i32 = 1;
+
+/// pa_sample_spec — must match the C layout: { enum format (c_int);
+/// uint32 rate; uint8 channels; } with tail padding to 4-byte alignment.
+#[repr(C)]
+struct PaSampleSpec {
+    format: i32,
+    rate: u32,
+    channels: u8,
+}
+
+/// Opaque pa_simple* handle (never dereferenced in Rust).
+type PaSimple = *mut c_void;
+
+extern "C" {
+    fn pa_simple_new(
+        server: *const c_char,
+        name: *const c_char,
+        dir: i32,
+        stream_name: *const c_char,
+        dev: *const c_char,
+        ss: *const PaSampleSpec,
+        map: *const c_void, // channel map; NULL -> pulse default for ss.channels
+        attr: *const c_void, // buffer attrs; NULL -> defaults
+        error: *mut i32,
+    ) -> PaSimple;
+
+    /// Blocks until `length` bytes are read (or error). Returns 0 on
+    /// success, negative on failure. `length` is size_t.
+    fn pa_simple_read(s: PaSimple, data: *mut c_void, length: usize, error: *mut i32) -> i32;
+
+    fn pa_simple_error(s: PaSimple, error: *mut i32) -> *const c_char;
+
+    fn pa_simple_disconnect(s: PaSimple);
+}
+
+/// Handle to a running capture. stop() signals the read loop and joins it.
 pub struct CaptureHandle {
-    quit_tx: Option<pw::channel::Sender<()>>,
+    quit: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl CaptureHandle {
     pub fn stop(mut self) {
-        if let Some(quit) = self.quit_tx.take() {
-            let _ = quit.send(());
-        }
+        self.quit.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
     }
 }
 
-/// State owned by the listener on the pw loop thread (never crosses a
-/// thread boundary, so !Send is fine).
-struct CaptureState {
-    format: AudioInfoRaw,
-    chunk_tx: mpsc::Sender<Vec<i16>>,
-    /// Audio buffers received so far (diagnostic heartbeat).
-    buffers: u64,
-}
-
-/// Start microphone capture. Returns Err if PipeWire is unavailable or the
-/// stream cannot be set up (surfaced to the UI instead of failing silently).
+/// Start microphone capture. Returns Err if the pulse server is
+/// unavailable or the stream cannot be set up (surfaced to the UI instead
+/// of failing silently).
 pub fn start_mic(chunk_tx: mpsc::Sender<Vec<i16>>) -> Result<CaptureHandle, String> {
-    let (quit_tx, quit_rx) = pw::channel::channel::<()>();
+    let quit = Arc::new(AtomicBool::new(false));
+    let quit_thread = quit.clone();
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
     let handle = std::thread::spawn(move || {
-        run_loop(chunk_tx, quit_rx, init_tx);
+        run_loop(chunk_tx, quit_thread, init_tx);
     });
 
     match init_rx.recv() {
         Ok(Ok(())) => Ok(CaptureHandle {
-            quit_tx: Some(quit_tx),
+            quit,
             handle: Some(handle),
         }),
         Ok(Err(e)) => {
+            // run_loop already sent the error and exited.
             let _ = handle.join();
             Err(e)
         }
@@ -82,159 +123,122 @@ pub fn start_mic(chunk_tx: mpsc::Sender<Vec<i16>>) -> Result<CaptureHandle, Stri
 
 fn run_loop(
     chunk_tx: mpsc::Sender<Vec<i16>>,
-    quit_rx: pw::channel::Receiver<()>,
+    quit: Arc<AtomicBool>,
     init_tx: mpsc::SyncSender<Result<(), String>>,
 ) {
-    let setup = (|| -> Result<(), pw::Error> {
-        pw::init();
-
-        let mainloop = pw::main_loop::MainLoopRc::new(None)?;
-        let context = pw::context::ContextRc::new(&mainloop, None)?;
-        let core = context.connect_rc(None)?;
-
-        // Quit receiver attached to THIS loop (callback runs on the loop
-        // thread, so it can safely stop the non-Send loop). The guard must
-        // outlive the run.
-        let _quit_guard = quit_rx.attach(mainloop.loop_(), {
-            let mainloop = mainloop.clone();
-            move |_| mainloop.quit()
-        });
-
-        // Advertise as an audio capture stream with a stable identity
-        // (shows up in wpctl status with its own volume/routing).
-        let props = properties! {
-            *pw::keys::MEDIA_TYPE => "Audio",
-            *pw::keys::MEDIA_CATEGORY => "Capture",
-            *pw::keys::MEDIA_ROLE => "Communication",
-            *pw::keys::APP_NAME => "Song Finder",
-            *pw::keys::NODE_NAME => "song-finder-capture",
-        };
-
-        let stream = pw::stream::StreamBox::new(&core, "Song Finder", props)?;
-
-        let _listener = stream
-            .add_local_listener_with_user_data(CaptureState {
-                format: AudioInfoRaw::default(),
-                chunk_tx,
-                buffers: 0,
-            })
-            .param_changed(|_stream, state, id, param| {
-                let Some(param) = param else {
-                    return;
-                };
-                if id != ParamType::Format.as_raw() {
-                    return;
-                }
-                let Ok((media_type, media_subtype)) = format_utils::parse_format(param) else {
-                    return;
-                };
-                if media_type != MediaType::Audio || media_subtype != MediaSubtype::Raw {
-                    return;
-                }
-                if state.format.parse(param).is_err() {
-                    log::warn!("PipeWire: failed to parse negotiated audio format");
-                    return;
-                }
-                log::info!(
-                    "PipeWire capture negotiated: rate={} Hz, channels={}",
-                    state.format.rate(),
-                    state.format.channels()
-                );
-            })
-            // RT callback (data thread): downmix interleaved S16LE frames to
-            // mono and push into the channel. Allocation-free enough for a
-            // scaffold; a ring scratch buffer is a future optimization.
-            .process(|stream, state| {
-                let Some(mut buffer) = stream.dequeue_buffer() else {
-                    return;
-                };
-                let datas = buffer.datas_mut();
-                if datas.is_empty() {
-                    return;
-                }
-                let channels = state.format.channels().max(1) as usize;
-                let data = &mut datas[0];
-                // chunk().size() is the VALID byte count (may be < allocated).
-                let byte_len = data.chunk().size() as usize;
-                state.buffers += 1;
-                if state.buffers == 1 || state.buffers % 2000 == 0 {
-                    log::info!(
-                        "PipeWire capture: buffer #{} ({} bytes)",
-                        state.buffers,
-                        byte_len
-                    );
-                }
-                let sample_count = byte_len / 2; // S16LE = 2 bytes/sample
-                if let Some(raw) = data.data() {
-                    let frames = sample_count / channels;
-                    let mut out: Vec<i16> = Vec::with_capacity(frames);
-                    for frame in 0..frames {
-                        let mut acc: i32 = 0;
-                        for ch in 0..channels {
-                            let off = (frame * channels + ch) * 2;
-                            if off + 1 < raw.len() {
-                                acc += i16::from_le_bytes([raw[off], raw[off + 1]]) as i32;
-                            }
-                        }
-                        out.push((acc / channels as i32) as i16);
-                    }
-                    if !out.is_empty() {
-                        // Unbounded channel: the gate consumes far faster
-                        // than 44.1 kHz produces, so this cannot grow in
-                        // practice; a bounded channel + drop counter is a
-                        // future hardening step.
-                        let _ = state.chunk_tx.send(out);
-                    }
-                }
-            })
-            .register()?;
-
-        // EnumFormat POD: S16LE at the pinned rate; channels free (we
-        // downmix). Shape matches the pipewire-rs upstream audio-capture
-        // example.
-        let mut audio_info = AudioInfoRaw::new();
-        audio_info.set_format(AudioFormat::S16LE);
-        audio_info.set_rate(CAPTURE_RATE);
-        let obj = Object {
-            type_: SpaTypes::ObjectParamFormat.as_raw(),
-            id: ParamType::EnumFormat.as_raw(),
-            properties: audio_info.into(),
-        };
-        let values: Vec<u8> = PodSerializer::serialize(
-            std::io::Cursor::new(Vec::new()),
-            &Value::Object(obj),
-        )
-        .expect("failed to serialize EnumFormat POD")
-        .0
-        .into_inner();
-        let mut params = [Pod::from_bytes(&values).expect("serialized POD is malformed")];
-
-        // Connect as INPUT (we consume from the default source):
-        // AUTOCONNECT (session manager wires the mic), MAP_BUFFERS (CPU
-        // access), RT_PROCESS (realtime data thread).
-        if let Err(e) = stream.connect(
-            Direction::Input,
-            None,
-            pw::stream::StreamFlags::AUTOCONNECT
-                | pw::stream::StreamFlags::MAP_BUFFERS
-                | pw::stream::StreamFlags::RT_PROCESS,
-            &mut params,
-        ) {
-            log::error!("PipeWire capture: stream.connect failed: {e}");
-            return Err(e);
+    let ss = PaSampleSpec {
+        format: PA_SAMPLE_S16LE,
+        rate: CAPTURE_RATE,
+        channels: 2,
+    };
+    let name = match CString::new("Song Finder") {
+        Ok(n) => n,
+        Err(_) => {
+            let _ = init_tx.send(Err("capture name not valid UTF-8-ish".into()));
+            return;
         }
-        log::info!(
-            "PipeWire capture: connect requested (AUTOCONNECT); awaiting link + format negotiation"
-        );
+    };
+    let stream_name = match CString::new("song-finder-capture") {
+        Ok(n) => n,
+        Err(_) => {
+            let _ = init_tx.send(Err("capture stream name invalid".into()));
+            return;
+        }
+    };
 
-        let _ = init_tx.send(Ok(()));
-        // `_listener`, `stream`, `_quit_guard`, `core` stay owned here for
-        // the whole run.
-        mainloop.run();
-        Ok(())
-    })();
+    let mut error = 0i32;
+    let s = unsafe {
+        pa_simple_new(
+            std::ptr::null(), // default server
+            name.as_ptr(),
+            PA_STREAM_RECORD,
+            stream_name.as_ptr(),
+            std::ptr::null(), // default source (audio-manager-input on FuriOS)
+            &ss,
+            std::ptr::null(), // default channel map for 2 ch
+            std::ptr::null(), // default buffer attrs
+            &mut error,
+        )
+    };
 
-    if let Err(e) = setup {
-        let _ = init_tx.send(Err(format!("PipeWire capture setup failed: {e}")));
+    if s.is_null() {
+        log::error!("pulse capture: pa_simple_new failed (pulse error {error})");
+        let _ = init_tx.send(Err(format!("pa_simple_new failed (pulse error {error})")));
+        return;
     }
+
+    log::info!(
+        "pulse capture: connected (S16LE {} Hz, {} ch; pipewire-pulse routes to the default source)",
+        CAPTURE_RATE,
+        ss.channels
+    );
+    let _ = init_tx.send(Ok(()));
+
+    // Blocking read loop. pulse keeps a record stream fed continuously
+    // (silence = zeros), so pa_simple_read returns roughly every buffer
+    // period (~23 ms at 1024 stereo frames) and the quit flag is seen
+    // promptly.
+    let frame_bytes = 2 * ss.channels as usize; // S16LE
+    let chunk_frames = 1024;
+    let mut read_buf = vec![0u8; chunk_frames * frame_bytes];
+    let channels = ss.channels as usize;
+    let mut buffers = 0u64;
+
+    loop {
+        if quit.load(Ordering::Relaxed) {
+            break;
+        }
+        let n = unsafe {
+            pa_simple_read(
+                s,
+                read_buf.as_mut_ptr() as *mut c_void,
+                read_buf.len(),
+                &mut error,
+            )
+        };
+        if n < 0 {
+            let msg = unsafe {
+                let p = pa_simple_error(s, &mut error);
+                if p.is_null() {
+                    format!("pulse error {error}")
+                } else {
+                    CStr::from_ptr(p).to_string_lossy().into_owned()
+                }
+            };
+            log::error!("pulse capture: pa_simple_read failed: {msg}");
+            break;
+        }
+        // pa_simple_read is all-or-nothing (blocks until the full buffer is
+        // read, returns 0). Some builds report the byte count instead — use
+        // whichever is meaningful.
+        let valid = if n > 0 { n as usize } else { read_buf.len() };
+        buffers += 1;
+        if buffers == 1 || buffers % 2000 == 0 {
+            log::info!("pulse capture: buffer #{} ({} bytes)", buffers, valid);
+        }
+
+        // Downmix interleaved S16LE frames to mono.
+        let frames = valid / frame_bytes;
+        let mut out: Vec<i16> = Vec::with_capacity(frames);
+        for f in 0..frames {
+            let mut acc: i32 = 0;
+            for c in 0..channels {
+                let off = (f * channels + c) * 2;
+                if off + 1 < valid {
+                    acc += i16::from_le_bytes([read_buf[off], read_buf[off + 1]]) as i32;
+                }
+            }
+            out.push((acc / channels as i32) as i16);
+        }
+        if !out.is_empty() {
+            // Unbounded channel: the gate consumes far faster than 44.1 kHz
+            // produces, so this cannot grow in practice.
+            let _ = chunk_tx.send(out);
+        }
+    }
+
+    unsafe {
+        pa_simple_disconnect(s);
+    }
+    log::info!("pulse capture: read loop exited after {buffers} buffers");
 }
