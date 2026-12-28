@@ -26,7 +26,11 @@ install -Dm755 target/release/song-finder "$HOME/.local/bin/song-finder"
 
 echo "==> Installing + compiling GSettings schema…"
 schema_dir="$HOME/.local/share/glib-2.0/schemas"
-install -Dm644 "$app_dir/data/org.songfinder.SongFinder.gschema.xml" "$schema_dir/"
+# NB: explicit target filename. `install -D` with a trailing-slash directory
+# destination fails with ENOTDIR ("cannot create regular file …: Not a
+# directory") — found on the FLX1 during first on-device install.
+install -Dm644 "$app_dir/data/org.songfinder.SongFinder.gschema.xml" \
+    "$schema_dir/org.songfinder.SongFinder.gschema.xml"
 glib-compile-schemas "$schema_dir"
 
 echo "==> Installing desktop entry + autostart…"
