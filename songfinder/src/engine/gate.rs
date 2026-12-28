@@ -39,7 +39,7 @@ const SPECTRUM_EVERY: usize = 4;
 /// gain brings the signal into the range the thresholds expect. The ring (and
 /// therefore the fingerprint handed to AcoustID) stays at the original level,
 /// so identification matches cleanly. f32 feature domain => no clipping.
-const FEATURE_GAIN: f32 = 8.0;
+const FEATURE_GAIN: f32 = 20.0;
 
 #[derive(Debug, Clone)]
 pub struct GateConfig {
@@ -130,6 +130,15 @@ pub struct Gate {
     mic_silence_reported: bool,
     /// Frame counter for periodic diagnostic logging.
     frame_idx: u64,
+    /// Last computed spectral features, persisted so the structure heuristic
+    /// reads consistent values on EVERY frame. The per-frame locals are only
+    /// computed on the ~93 ms spectrum frames; on the 3-of-4 inter-spectrum
+    /// frames they fall back to placeholders (entropy=1.0) that forced
+    /// structure=0.35 and decayed music_run faster than it accumulated —
+    /// a hard blocker to ever confirming a track.
+    last_entropy: f32,
+    last_flux: f32,
+    last_centroid: f32,
 }
 
 impl Gate {
@@ -160,6 +169,9 @@ impl Gate {
             zero_run: 0.0,
             mic_silence_reported: false,
             frame_idx: 0,
+            last_entropy: 1.0,
+            last_flux: 1.0,
+            last_centroid: 0.0,
         }
     }
 
@@ -284,6 +296,7 @@ impl Gate {
                     .fold(0.0f32, |acc, (k, m)| {
                         acc + m * (k as f32 * SAMPLE_RATE as f32 / FRAME as f32)
                     });
+                self.last_centroid = centroid;
 
                 // spectral flux (L1 distance between normalized spectra)
                 flux = match &self.prev_mags {
@@ -292,6 +305,7 @@ impl Gate {
                     }
                     _ => 1.0,
                 };
+                self.last_flux = flux;
                 self.prev_mags = Some(mags.clone());
 
                 // normalized spectral entropy (music: structured => lower)
@@ -300,6 +314,7 @@ impl Gate {
                     .filter(|m| **m > 1e-9)
                     .fold(0.0f32, |acc, m| acc - m * m.log2())
                     / ((bins + 1) as f32).log2();
+                self.last_entropy = entropy;
 
                 // chroma accumulation (12 pitch classes, 60..4000 Hz)
                 for k in 1..=bins {
@@ -322,7 +337,15 @@ impl Gate {
         let energy = ((rms - self.cfg.silence_threshold)
             / (self.cfg.music_threshold - self.cfg.silence_threshold).max(1e-6))
             .clamp(0.0, 1.0);
-        let structure = if entropy < 0.92 && flux < 0.6 && centroid > 60.0 && zcr < 0.45 {
+        // NB: read the PERSISTED spectral features (self.last_*), not the
+        // per-frame locals — the locals are placeholders on the 3-of-4
+        // inter-spectrum frames. flux relaxed 0.6 -> 0.9: this music's flux
+        // measured 0.45-0.86, so <0.6 rejected ~60% of genuine music frames.
+        let structure = if self.last_entropy < 0.92
+            && self.last_flux < 0.9
+            && self.last_centroid > 60.0
+            && zcr < 0.45
+        {
             1.0
         } else {
             0.35
@@ -382,9 +405,13 @@ impl Gate {
         self.frame_idx += 1;
         if self.frame_idx % 43 == 0 {
             log::info!(
-                "gate: rms={rms:.4} score={score:.3} music_run={:.2}s state={:?} structure={structure:.2} ent={entropy:.3} flux={flux:.3} cen={centroid:.0} zcr={zcr:.3}",
+                "gate: rms={rms:.4} score={score:.3} music_run={:.2}s state={:?} structure={structure:.2} ent={:.3} flux={:.3} cen={:.0} zcr={:.3}",
                 self.music_run,
-                self.state
+                self.state,
+                self.last_entropy,
+                self.last_flux,
+                self.last_centroid,
+                zcr
             );
         }
 
