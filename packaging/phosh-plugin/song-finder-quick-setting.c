@@ -85,25 +85,26 @@ on_clicked (PhoshSongFinderQuickSetting *self)
  * (/usr/share/applications), so it returns NULL for a per-user install in
  * ~/.local/share/applications (XDG_DATA_HOME) — exactly where
  * packaging/install.sh puts the entry. That made every long-press bail with
- * "no .desktop" (seen in the Phosh journal). Instead look the entry up by ID
- * the way the app drawer does (that search covers XDG_DATA_HOME too), and
- * fall back to the explicit per-user path so the tile works either way. */
+ * "no .desktop" (seen in the Phosh journal). Resolve the .desktop file
+ * explicitly instead: user dir first, then the system dir. */
 static void
 on_long_pressed (gpointer user_data)
 {
   GAppInfo *app_info = NULL;
   GError *error = NULL;
+  g_autofree char *user_path =
+      g_build_filename (g_get_user_data_dir (), "applications",
+                        SONG_FINDER_DESKTOP_ID ".desktop", NULL);
+  g_autofree char *system_path =
+      g_build_filename ("/usr/share/applications",
+                        SONG_FINDER_DESKTOP_ID ".desktop", NULL);
 
   (void)user_data;
 
-  app_info = g_app_info_get_default_for_id (SONG_FINDER_DESKTOP_ID, NULL);
-  if (app_info == NULL) {
-    g_autofree char *path =
-        g_build_filename (g_get_user_data_dir (), "applications",
-                          SONG_FINDER_DESKTOP_ID ".desktop", NULL);
-    if (g_file_test (path, G_FILE_TEST_EXISTS))
-      app_info = g_desktop_app_info_new_from_filename (path);
-  }
+  if (g_file_test (user_path, G_FILE_TEST_EXISTS))
+    app_info = (GAppInfo *) g_desktop_app_info_new_from_filename (user_path);
+  if (app_info == NULL && g_file_test (system_path, G_FILE_TEST_EXISTS))
+    app_info = (GAppInfo *) g_desktop_app_info_new_from_filename (system_path);
 
   if (app_info == NULL) {
     g_warning ("song-finder plugin: no .desktop for %s", SONG_FINDER_DESKTOP_ID);
