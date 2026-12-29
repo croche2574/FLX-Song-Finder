@@ -48,10 +48,6 @@ pub fn run(online: Arc<AtomicBool>) {
     // notification activation) do NOT set it, so they present the window.
     // Only the FIRST activate honours this; later ones always show.
     let bg_pending = Cell::new(std::env::var_os("SONGFINDER_BACKGROUND").is_some());
-    // Set by the glass-theme restart when the window was open at restart
-    // time: the successor re-SHOWS (not presents) it on its first activate
-    // so the window reappears without stealing focus. Consumed once.
-    let reopen_nofocus = Cell::new(std::env::var_os("SONGFINDER_REOPEN").is_some());
 
     // Notifier created up front so the glass-theme restart path can
     // dismiss the now-playing card before exiting; build_ui shares it.
@@ -69,7 +65,7 @@ pub fn run(online: Arc<AtomicBool>) {
     // the restart. run() blocks forever below, so this binding keeps it
     // (and its signal connection) alive for the life of the app — letting
     // it drop would silently kill the watcher.
-    let _glass_keepalive = spawn_glass_theme_watcher(window.clone(), notifier.clone());
+    let _glass_keepalive = spawn_glass_theme_watcher(notifier.clone());
 
     application.connect_activate(move |app| {
         // Build the engine + UI exactly once. (Bind the check first so the
@@ -78,26 +74,19 @@ pub fn run(online: Arc<AtomicBool>) {
         if needs_build {
             build_ui(app, online.clone(), window.clone(), notifier.clone());
         }
-        // Show the window on activate — unless this is the background
-        // autostart (headless) or a glass-restart reopen (show, no focus).
-        // Cell::get/set take &self (interior mutability), so the closure
-        // stays an Fn; Cell::take would need &mut and force FnMut.
+        // Present the window — unless this is the background autostart or
+        // a headless glass-restart successor (both set SONGFINDER_BACKGROUND,
+        // so the first activate stays windowless). Cell::get/set take &self
+        // (interior mutability), so the closure stays an Fn; Cell::take
+        // would need &mut and force FnMut.
         let was_background = bg_pending.get();
         bg_pending.set(false);
-        let do_reopen = reopen_nofocus.get();
-        reopen_nofocus.set(false);
         if !was_background {
             // Clone the handle out first so no RefCell borrow is held
-            // across show/present().
+            // across present().
             let cached = window.borrow().clone();
             if let Some(win) = cached {
-                if do_reopen {
-                    // Glass-restart reopen: reappear, but do NOT grab
-                    // focus (show, not present).
-                    win.show();
-                } else {
-                    win.present();
-                }
+                win.present();
             }
         }
     });
@@ -115,10 +104,7 @@ pub fn run(online: Arc<AtomicBool>) {
 ///
 /// No-op off FuriOS (where the io.furios.phosh.shell schema is absent),
 /// so the app simply does not auto-restart there.
-fn spawn_glass_theme_watcher(
-    window: Rc<RefCell<Option<libadwaita::ApplicationWindow>>>,
-    notifier: Arc<Mutex<Notifier>>,
-) -> Option<gio::Settings> {
+fn spawn_glass_theme_watcher(notifier: Arc<Mutex<Notifier>>) -> Option<gio::Settings> {
     // Guard: only FuriOS ships this schema. Constructing Settings without
     // it would yield an invalid object, so check availability first.
     let Some(source) = gio::SettingsSchemaSource::default() else {
@@ -161,7 +147,7 @@ fn spawn_glass_theme_watcher(
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
             if now >= at {
-                restart_for_theme(&window, &notifier);
+                restart_for_theme(&notifier);
             }
         }
         glib::ControlFlow::Continue
@@ -178,19 +164,7 @@ fn spawn_glass_theme_watcher(
 /// card, spawn a detached successor that waits for this process to release
 /// the single-instance bus name, then exit. The successor inherits the
 /// environment and re-reads ~/.config/gtk-4.0/gtk.css at its own startup.
-fn restart_for_theme(
-    window: &Rc<RefCell<Option<libadwaita::ApplicationWindow>>>,
-    notifier: &Arc<Mutex<Notifier>>,
-) {
-    // Preserve the user's view: a visible window comes back presented; a
-    // headless service stays headless (SONGFINDER_BACKGROUND gates the
-    // successor's first activate).
-    let was_visible = window
-        .borrow()
-        .as_ref()
-        .map(|w| w.is_visible())
-        .unwrap_or(false);
-
+fn restart_for_theme(notifier: &Arc<Mutex<Notifier>>) {
     // Dismiss the persistent notification so the successor does not leave a
     // duplicate banner behind. dismiss() blocks until the D-Bus removal is
     // sent, so it completes before we exit.
@@ -203,8 +177,8 @@ fn restart_for_theme(
 
     // Successor: new session (setsid) so it survives this process's exit,
     // waits for this process to release the single-instance bus name, then
-    // execs in place of the shell. SONGFINDER_BACKGROUND mirrors the
-    // current visibility. The wait is CAPPED: `kill -0` keeps succeeding
+    // execs in place of the shell (headless — see below). The wait is
+    // CAPPED: `kill -0` keeps succeeding
     // while a zombie of this pid lingers (unreaped by its parent), so we
     // give up after ~3 s and proceed anyway — by then this process is
     // certainly dead (a zombie holds no bus name), so the successor can
@@ -219,16 +193,12 @@ fn restart_for_theme(
     );
     let mut cmd = std::process::Command::new("sh");
     cmd.arg("-c").arg(&script);
-    if was_visible {
-        // Reopen the window, but WITHOUT grabbing focus: the successor
-        // shows (not presents) it, so it reappears where the user left it
-        // without yanking the foreground away from whatever they were doing.
-        cmd.env_remove("SONGFINDER_BACKGROUND");
-        cmd.env("SONGFINDER_REOPEN", "1");
-    } else {
-        cmd.env("SONGFINDER_BACKGROUND", "1");
-        cmd.env_remove("SONGFINDER_REOPEN");
-    }
+    // Always restart headless. The Phosh shell foregrounds the app whenever
+    // its window gets mapped, so re-showing the window here would yank the
+    // foreground away from whatever the user is doing. The window is simply
+    // recreated (freshly themed) and appears when the user next opens the
+    // app. SONGFINDER_BACKGROUND gates the successor's first activate.
+    cmd.env("SONGFINDER_BACKGROUND", "1");
     // Detach into a new session so the successor is not killed if this
     // process is a session/group leader or its terminal goes away.
     #[cfg(unix)]
