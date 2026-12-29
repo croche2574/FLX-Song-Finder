@@ -1,0 +1,9 @@
+[Plugin]
+# Internal id — must match the name enabled in
+#   gsettings set sm.puri.phosh.plugins quick-settings "[..., 'song-finder-quick-setting']"
+Id=song-finder-quick-setting
+Name=Song Finder Quick Setting
+Types=quick-setting;
+Comment=Toggle Song Finder music recognition; long-press to open the app
+Plugin=/usr/lib/aarch64-linux-gnu/phosh/plugins/libphosh-plugin-song-finder-quick-setting.so
+Icon=applications-multimedia-symbolic
