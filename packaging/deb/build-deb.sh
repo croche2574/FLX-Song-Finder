@@ -66,8 +66,12 @@ sed "s|^Exec=song-finder$|Exec=/usr/bin/song-finder|" \
 sed "s|^Exec=song-finder$|Exec=/usr/bin/song-finder|" \
     "$app_dir/data/org.songfinder.SongFinder.service" \
     > "$PKG/usr/share/dbus-1/services/org.songfinder.SongFinder.service"
-# system-wide headless autostart
-sed "s|^Exec=song-finder$|Exec=env SONGFINDER_BACKGROUND=1 /usr/bin/song-finder|" \
+# system-wide headless autostart. Strip DBusActivatable: autostart must exec
+# directly with SONGFINDER_BACKGROUND=1 (headless) and never route through
+# D-Bus activation — the .service Exec has no SONGFINDER_BACKGROUND, so an
+# activated autostart would pop a window at login.
+sed -e "s|^Exec=song-finder$|Exec=env SONGFINDER_BACKGROUND=1 /usr/bin/song-finder|" \
+    -e "/^DBusActivatable=true$/d" \
     "$app_dir/data/org.songfinder.SongFinder.desktop" \
     > "$PKG/etc/xdg/autostart/org.songfinder.SongFinder.desktop"
 # quick-settings plugin

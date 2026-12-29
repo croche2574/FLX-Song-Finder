@@ -63,7 +63,10 @@ install -Dm644 "$desktop_tmp" \
 # long-press, notification activation) — those activate the running
 # instance, which then presents the window.
 mkdir -p "$HOME/.config/autostart"
-sed "s|^Exec=song-finder$|Exec=env SONGFINDER_BACKGROUND=1 $app_exec|" \
+# Strip DBusActivatable (autostart execs directly, headless — never via
+# D-Bus activation, whose .service Exec lacks SONGFINDER_BACKGROUND).
+sed -e "s|^Exec=song-finder$|Exec=env SONGFINDER_BACKGROUND=1 $app_exec|" \
+    -e "/^DBusActivatable=true$/d" \
     "$desktop_src" > "$desktop_tmp"
 install -Dm644 "$desktop_tmp" \
     "$HOME/.config/autostart/org.songfinder.SongFinder.desktop"

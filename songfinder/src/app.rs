@@ -48,6 +48,10 @@ pub fn run(online: Arc<AtomicBool>) {
     // notification activation) do NOT set it, so they present the window.
     // Only the FIRST activate honours this; later ones always show.
     let bg_pending = Cell::new(std::env::var_os("SONGFINDER_BACKGROUND").is_some());
+    // Set by the glass-theme restart when the window was open at restart
+    // time: the successor re-SHOWS (not presents) it on its first activate
+    // so the window reappears without stealing focus. Consumed once.
+    let reopen_nofocus = Cell::new(std::env::var_os("SONGFINDER_REOPEN").is_some());
 
     // Notifier created up front so the glass-theme restart path can
     // dismiss the now-playing card before exiting; build_ui shares it.
@@ -74,17 +78,26 @@ pub fn run(online: Arc<AtomicBool>) {
         if needs_build {
             build_ui(app, online.clone(), window.clone(), notifier.clone());
         }
-        // Present the window — unless this is the background autostart.
+        // Show the window on activate — unless this is the background
+        // autostart (headless) or a glass-restart reopen (show, no focus).
         // Cell::get/set take &self (interior mutability), so the closure
         // stays an Fn; Cell::take would need &mut and force FnMut.
         let was_background = bg_pending.get();
         bg_pending.set(false);
+        let do_reopen = reopen_nofocus.get();
+        reopen_nofocus.set(false);
         if !was_background {
             // Clone the handle out first so no RefCell borrow is held
-            // across present().
+            // across show/present().
             let cached = window.borrow().clone();
             if let Some(win) = cached {
-                win.present();
+                if do_reopen {
+                    // Glass-restart reopen: reappear, but do NOT grab
+                    // focus (show, not present).
+                    win.show();
+                } else {
+                    win.present();
+                }
             }
         }
     });
@@ -207,9 +220,14 @@ fn restart_for_theme(
     let mut cmd = std::process::Command::new("sh");
     cmd.arg("-c").arg(&script);
     if was_visible {
+        // Reopen the window, but WITHOUT grabbing focus: the successor
+        // shows (not presents) it, so it reappears where the user left it
+        // without yanking the foreground away from whatever they were doing.
         cmd.env_remove("SONGFINDER_BACKGROUND");
+        cmd.env("SONGFINDER_REOPEN", "1");
     } else {
         cmd.env("SONGFINDER_BACKGROUND", "1");
+        cmd.env_remove("SONGFINDER_REOPEN");
     }
     // Detach into a new session so the successor is not killed if this
     // process is a session/group leader or its terminal goes away.
