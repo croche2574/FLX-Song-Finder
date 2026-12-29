@@ -48,6 +48,11 @@ fn build_ui(app: &libadwaita::Application, online: Arc<AtomicBool>) {
     }));
     let lookup_cfg = Arc::new(Mutex::new(LookupConfig::from_settings(&settings)));
 
+    // The now-playing notifier. Created early so BOTH the settings-change
+    // handler (below) and the event drain can reach it. Shared behind
+    // Arc<Mutex> so closures stay Fn.
+    let notifier = Arc::new(Mutex::new(Notifier::new()));
+
     // RAM channel carrying WAV clips from the analysis loop to the lookup
     // worker. Audio travels in memory only — it is never written to disk.
     let (audd_tx, audd_rx) = mpsc::channel::<Vec<u8>>();
@@ -69,8 +74,10 @@ fn build_ui(app: &libadwaita::Application, online: Arc<AtomicBool>) {
         let cmd_tx = cmd_tx.clone();
         let params = params.clone();
         let lookup_cfg = lookup_cfg.clone();
-        move |s: &gio::Settings, _key: &str| {
-            let _ = cmd_tx.send(EngineCmd::Listen(s.boolean("listening")));
+        let notifier = notifier.clone();
+        move |s: &gio::Settings, key: &str| {
+            let listening = s.boolean("listening");
+            let _ = cmd_tx.send(EngineCmd::Listen(listening));
             {
                 let mut p = params.lock().expect("params lock");
                 p.gate_sensitivity = s.double("gate-sensitivity");
@@ -80,6 +87,19 @@ fn build_ui(app: &libadwaita::Application, online: Arc<AtomicBool>) {
                 let mut c = lookup_cfg.lock().expect("lookup cfg lock");
                 c.audd_token = s.string("audd-token").to_string();
                 c.dedup_cooldown_secs = s.int("dedup-cooldown-secs") as i64;
+            }
+            // React to the listening toggle: show (or dismiss) the
+            // now-playing notification. GSettings 'changed' only fires on
+            // an actual value change, so key == "listening" means it
+            // flipped. On -> re-show "Listening for music…" (the keepalive
+            // timer then holds it up); off -> dismiss it.
+            if key == "listening" {
+                let mut n = notifier.lock().expect("notifier");
+                if listening {
+                    n.update_now_playing("Listening for music…", "");
+                } else {
+                    n.dismiss();
+                }
             }
         }
     });
@@ -187,7 +207,6 @@ fn build_ui(app: &libadwaita::Application, online: Arc<AtomicBool>) {
 
     // ---- initial state (must run BEFORE the drain closure below takes
     // ownership of the widgets) --------------------------------------------
-    let notifier = Arc::new(Mutex::new(Notifier::new()));
     // list_identified returns newest-first; prepend each (oldest first) so
     // the list ends up newest-on-top.
     for t in store.list_identified(200).into_iter().rev() {
@@ -195,7 +214,10 @@ fn build_ui(app: &libadwaita::Application, online: Arc<AtomicBool>) {
     }
     if settings::listening(&settings) {
         let _ = cmd_tx.send(EngineCmd::Listen(true));
-        notifier.lock().expect("notifier").update_now_playing("Listening for music…");
+        notifier
+            .lock()
+            .expect("notifier")
+            .update_now_playing("Listening for music…", "");
     } else {
         status_label.set_text("Song Finder is off — flip the switch or the quick-settings tile.");
     }
@@ -203,8 +225,11 @@ fn build_ui(app: &libadwaita::Application, online: Arc<AtomicBool>) {
     // ---- event handling (main thread) -----------------------------------
     // Drained on the main loop by the 150 ms timeout (glib 0.22 has no
     // channel type). The notifier sits behind Arc<Mutex> so the closure
-    // stays an Fn.
-    let mut event_rx = event_rx;
+    // stays an Fn. The `move` closure owns event_rx and mutates its own
+    // copy (FnMut), so no outer `mut` binding is needed.
+    // Clone for the keepalive timer below — the drain closure (next) moves
+    // the original `notifier` into itself.
+    let notifier_keepalive = notifier.clone();
     glib::timeout_add_local(std::time::Duration::from_millis(150), move || {
         while let Ok(ev) = event_rx.try_recv() {
             match ev {
@@ -217,13 +242,13 @@ fn build_ui(app: &libadwaita::Application, online: Arc<AtomicBool>) {
                         .map(|a| format!(" — {a}"))
                         .unwrap_or_default();
                     status_label.set_text(&format!("♪ {} — {}{}", t.title, t.artist, album));
-                    notifier
-                        .lock()
-                        .expect("notifier")
-                        .update_now_playing(&format!(
-                            "Now playing: {} — {}{}",
-                            t.title, t.artist, album
-                        ));
+                    // Summary = song title (the lock-screen-visible part
+                    // with privacy on); body = artist/album detail (shown
+                    // once the phone is unlocked).
+                    notifier.lock().expect("notifier").update_now_playing(
+                        &format!("Now playing: {}", t.title),
+                        &format!("{}{}", t.artist, album),
+                    );
                     add_track_row(&list, &t);
                 }
                 EngineEvent::MicSilence => {
@@ -236,6 +261,17 @@ fn build_ui(app: &libadwaita::Application, online: Arc<AtomicBool>) {
                 }
             }
         }
+        glib::ControlFlow::Continue
+    });
+
+    // Keepalive: while the now-playing notification is showing (listening
+    // on), re-post it every 10 s so a swipe-away comes straight back —
+    // effectively undismissible. keepalive() is a no-op when nothing is
+    // showing (listening off), so this runs unconditionally and safely.
+    // Re-posting an active notification is an in-place replace (same id);
+    // a dismissed one is revived under a new id, which update() captures.
+    glib::timeout_add_local(std::time::Duration::from_secs(10), move || {
+        notifier_keepalive.lock().expect("notifier").keepalive();
         glib::ControlFlow::Continue
     });
 

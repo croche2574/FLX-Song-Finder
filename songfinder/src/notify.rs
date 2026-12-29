@@ -11,7 +11,7 @@
 //! never replaced and piled up. Holding the handle lets us `update()` (in
 //! place) and `close()` (on dismiss / app exit).
 
-use notify_rust::{Notification, NotificationHandle};
+use notify_rust::{Notification, NotificationHandle, Timeout};
 
 pub struct Notifier {
     // The shown now-playing notification. Held so it can be updated in
@@ -26,30 +26,48 @@ impl Notifier {
 
     /// Update (or create) the now-playing notification, in place.
     ///
-    /// `text` goes in the SUMMARY (the title position), not the body: with
-    /// lock-screen privacy on, Phosh shows the app name + summary and hides
-    /// the body, so the summary is the only place the song name can appear
-    /// while the phone is locked. The app name is set to "Song Finder" so
-    /// the top line reads cleanly too.
-    pub fn update_now_playing(&mut self, text: &str) {
-        // Already showing: mutate the summary and re-post under the same id
-        // (the server replaces the old one — no pile-up). DerefMut gives
-        // access to the inner Notification's builder methods.
+    /// `summary` goes in the title position — with lock-screen privacy on,
+    /// Phosh shows the app name + summary and hides the body, so the
+    /// summary is the only place the song name can appear while locked.
+    /// `body` carries the artist/album detail (visible once unlocked).
+    /// The app name is set to "Song Finder" so the top line reads cleanly.
+    pub fn update_now_playing(&mut self, summary: &str, body: &str) {
+        // Already showing: mutate summary + body and re-post under the
+        // same id (the server replaces the old one — no pile-up).
+        // DerefMut gives access to the inner Notification's builder.
         if let Some(h) = self.handle.as_mut() {
-            h.summary(text);
+            h.summary(summary);
+            h.body(body);
             if let Err(e) = h.update() {
                 log::warn!("notification update failed: {e}");
             }
             return;
         }
         // First time: show it and keep the handle for future updates.
+        // Timeout::Never => the notification does not auto-expire; it
+        // persists while listening is on (the keepalive re-posts it if
+        // swiped) and is explicitly dismissed when listening goes off.
         let mut n = Notification::new();
         n.appname("Song Finder")
-            .summary(text)
-            .icon("audio-x-generic");
+            .summary(summary)
+            .body(body)
+            .icon("audio-x-generic")
+            .timeout(Timeout::Never);
         match n.show() {
             Ok(h) => self.handle = Some(h),
             Err(e) => log::warn!("notification failed: {e}"),
+        }
+    }
+
+    /// Re-post the current notification as-is (a keepalive). While the
+    /// listening toggle is on the app calls this on a timer, so a
+    /// notification the user (or the shell) swipes away immediately comes
+    /// back — effectively undismissible. No-op when nothing is showing.
+    pub fn keepalive(&mut self) {
+        if let Some(h) = self.handle.as_mut() {
+            if let Err(e) = h.update() {
+                log::warn!("notification keepalive failed: {e}");
+            }
         }
     }
 
