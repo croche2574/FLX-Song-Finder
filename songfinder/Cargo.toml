@@ -9,9 +9,11 @@ license = "MIT"
 # UI: GTK4 + libadwaita (Phosh-native). The GTK4 bindings crate is `gtk4`
 # (NOT `gtk` — that's the legacy GTK3 lineage). libadwaita-rs 0.9.x pairs
 # with gtk4 0.11.x. The `v1_6` feature exposes the libadwaita <= 1.6 API
-# surface (EntryRow, SpinRow, ToolbarView, PreferencesPage, ...); adjust to
-# the libadwaita version on the target phone (FuriOS ≈ Debian trixie).
-gtk4 = "0.11"
+# surface (EntryRow, SpinRow, ToolbarView, PreferencesPage, ...); gtk4's
+# `v4_12` feature exposes ListBox::remove_all (used by the Clear action).
+# Adjust to the versions on the target phone (FLX1 ships GTK4 4.24 /
+# libadwaita 1.9; FuriOS ≈ Debian trixie).
+gtk4 = { version = "0.11", features = ["v4_12"] }
 libadwaita = { version = "0.9", features = ["v1_6"] }
 
 # Audio capture: a `parec` subprocess (src/engine/capture.rs) reading raw

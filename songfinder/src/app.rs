@@ -227,6 +227,34 @@ fn shell_escape(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Unix seconds -> RFC 3339 UTC timestamp (for the JSON export). Falls
+/// back to the raw number if the timestamp is out of range.
+fn iso_ts(ts: i64) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|d| d.to_rfc3339())
+        .unwrap_or_else(|| ts.to_string())
+}
+
+/// Where the JSON export is written: ~/Downloads (created if missing),
+/// falling back to $HOME. XDG_DOWNLOAD_DIR is usually resolved via the
+/// user-dirs database rather than the environment, so it is only a hint.
+fn export_dir() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("XDG_DOWNLOAD_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        if dir.is_dir() {
+            return dir;
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let downloads = std::path::PathBuf::from(&home).join("Downloads");
+        if downloads.is_dir() || std::fs::create_dir_all(&downloads).is_ok() {
+            return downloads;
+        }
+        return std::path::PathBuf::from(home);
+    }
+    std::path::PathBuf::from(".")
+}
+
 fn build_ui(
     app: &libadwaita::Application,
     online: Arc<AtomicBool>,
@@ -358,6 +386,113 @@ fn build_ui(
     root.append(&toggle_row);
     root.append(&status_label);
     root.append(&scroller);
+
+    // ---- export / clear actions for the identified list ----------------
+    // Clones of the status label, list, notifier and window are taken
+    // HERE, before the event-drain closure (further down) moves the
+    // originals into itself and before `window` is cached into window_cell.
+    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    actions.set_halign(gtk4::Align::Center);
+    actions.set_margin_top(6);
+    let export_btn = gtk4::Button::with_label("Export");
+    let clear_btn = gtk4::Button::with_label("Clear");
+    actions.append(&export_btn);
+    actions.append(&clear_btn);
+    root.append(&actions);
+
+    // Export: write every identified track to a JSON file in the user's
+    // Downloads folder (created if missing, $HOME fallback). The store is
+    // the source of truth — open a fresh connection (WAL allows it; clicks
+    // are rare). Reports the outcome in the status card + a notification.
+    {
+        let status = status_label.clone();
+        let notifier = notifier.clone();
+        export_btn.connect_clicked(move |_| {
+            let store = match store::Store::open(store::default_path()) {
+                Ok(s) => s,
+                Err(e) => {
+                    status.set_text(&format!("Export failed: {e}"));
+                    return;
+                }
+            };
+            let tracks = store.list_identified(i64::MAX);
+            if tracks.is_empty() {
+                status.set_text("Nothing to export — the list is empty.");
+                return;
+            }
+            let count = tracks.len();
+            let track_json: Vec<serde_json::Value> = tracks
+                .into_iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "title": t.title,
+                        "artist": t.artist,
+                        "album": t.album,
+                        "score": t.score,
+                        "identified_at": iso_ts(t.ts),
+                        "timestamp": t.ts,
+                    })
+                })
+                .collect();
+            let export = serde_json::json!({
+                "app": "Song Finder",
+                "exported_at": chrono::Utc::now().to_rfc3339(),
+                "count": count,
+                "tracks": track_json,
+            });
+            let dir = export_dir();
+            // .to_string() makes the stamp owned: DelayedFormat borrows the
+            // datetime, and binding it off a temporary would dangle.
+            let stamp = chrono::Utc::now().format("%Y-%m-%d-%H%M%S").to_string();
+            let path = dir.join(format!("song-finder-{stamp}.json"));
+            let body = serde_json::to_string_pretty(&export).unwrap_or_default();
+            match std::fs::write(&path, body) {
+                Ok(_) => {
+                    let msg = format!("Exported {count} track(s) to {}", path.display());
+                    status.set_text(&msg);
+                    notifier.lock().expect("notifier").warn(&msg);
+                }
+                Err(e) => status.set_text(&format!("Export failed: {e}")),
+            }
+        });
+    }
+
+    // Clear: ask first (AlertDialog), then wipe the identified table and
+    // the on-screen list. Only the `identified` table is touched, so a
+    // cleared song can be re-identified afterwards.
+    {
+        let list = list.clone();
+        let status = status_label.clone();
+        let window = window.clone();
+        clear_btn.connect_clicked(move |_| {
+            let dialog = libadwaita::AlertDialog::new(
+                Some("Clear the list?"),
+                Some("This permanently deletes every identified track from Song Finder. This cannot be undone."),
+            );
+            dialog.add_responses(&[("cancel", "Cancel"), ("clear", "Clear")]);
+            // The cancellable param is Option<&impl IsA<gio::Cancellable>>;
+            // a bare None is un-inferable, so pin the concrete type.
+            dialog.choose(Some(&window), None::<&gio::Cancellable>, {
+                let list = list.clone();
+                let status = status.clone();
+                move |response: glib::GString| {
+                    if response.as_str() != "clear" {
+                        return;
+                    }
+                    match store::Store::open(store::default_path()) {
+                        Ok(s) => match s.clear_identified() {
+                            Ok(()) => {
+                                list.remove_all();
+                                status.set_text("List cleared.");
+                            }
+                            Err(e) => status.set_text(&format!("Clear failed: {e}")),
+                        },
+                        Err(e) => status.set_text(&format!("Clear failed: {e}")),
+                    }
+                }
+            });
+        });
+    }
     // NB: do NOT set_content(&root) here — root is parented into the Stack
     // below (add_named). Parenting it to the toolbar first breaks the
     // widget tree (gtk_widget_set_parent assertion on the phone).

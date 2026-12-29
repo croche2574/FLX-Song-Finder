@@ -250,4 +250,12 @@ impl Store {
             })
             .unwrap_or_default()
     }
+
+    /// Delete every identified track (the "Clear" action). Only the
+    /// `identified` table is touched — the dedup ledger is left alone, so
+    /// a cleared song can be re-identified and re-added afterwards.
+    pub fn clear_identified(&self) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM identified", [])?;
+        Ok(())
+    }
 }
