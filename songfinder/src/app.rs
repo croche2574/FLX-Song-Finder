@@ -59,7 +59,13 @@ pub fn run(online: Arc<AtomicBool>) {
     // FuriOS (the io.furios.phosh.shell schema is absent there). Set up
     // BEFORE the activate closure below moves window/notifier — the watcher
     // holds independent Rc/Arc clones of the same objects.
-    spawn_glass_theme_watcher(window.clone(), notifier.clone());
+    //
+    // The returned GSettings handle MUST be kept alive for the whole
+    // session: it is the object emitting the "changed" signals that drive
+    // the restart. run() blocks forever below, so this binding keeps it
+    // (and its signal connection) alive for the life of the app — letting
+    // it drop would silently kill the watcher.
+    let _glass_keepalive = spawn_glass_theme_watcher(window.clone(), notifier.clone());
 
     application.connect_activate(move |app| {
         // Build the engine + UI exactly once. (Bind the check first so the
@@ -99,14 +105,14 @@ pub fn run(online: Arc<AtomicBool>) {
 fn spawn_glass_theme_watcher(
     window: Rc<RefCell<Option<libadwaita::ApplicationWindow>>>,
     notifier: Arc<Mutex<Notifier>>,
-) {
+) -> Option<gio::Settings> {
     // Guard: only FuriOS ships this schema. Constructing Settings without
     // it would yield an invalid object, so check availability first.
     let Some(source) = gio::SettingsSchemaSource::default() else {
-        return;
+        return None;
     };
     if source.lookup("io.furios.phosh.shell", true).is_none() {
-        return;
+        return None;
     }
 
     let glass = gio::Settings::new("io.furios.phosh.shell");
@@ -124,6 +130,7 @@ fn spawn_glass_theme_watcher(
             // shell tweaks do not bounce the app.
             let relevant = key.starts_with("glass-") || key == "accent-color-custom";
             if relevant {
+                log::debug!("glass theme watcher: '{key}' changed — restart scheduled");
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis())
@@ -146,6 +153,12 @@ fn spawn_glass_theme_watcher(
         }
         glib::ControlFlow::Continue
     });
+
+    log::info!("glass theme watcher: active (watching io.furios.phosh.shell)");
+    // Hand the Settings handle back so the caller keeps it alive for the
+    // whole session (see run()). Dropping it here would tear down the
+    // "changed" connection above before it ever fired.
+    Some(glass)
 }
 
 /// Restart into the (newly written) glass theme: dismiss the now-playing
@@ -182,9 +195,12 @@ fn restart_for_theme(
     // while a zombie of this pid lingers (unreaped by its parent), so we
     // give up after ~3 s and proceed anyway — by then this process is
     // certainly dead (a zombie holds no bus name), so the successor can
-    // safely claim it.
+    // safely claim it. The trailing `sleep 0.5` gives the D-Bus daemon a
+    // moment to release the bus name after this process exits; without it
+    // the successor could briefly register as a "remote" instance and exit,
+    // leaving no app running.
     let script = format!(
-        "for i in $(seq 1 30); do kill -0 {} 2>/dev/null || break; sleep 0.1; done; exec {}",
+        "for i in $(seq 1 30); do kill -0 {} 2>/dev/null || break; sleep 0.1; done; sleep 0.5; exec {}",
         std::process::id(),
         shell_escape(&exe.to_string_lossy()),
     );
