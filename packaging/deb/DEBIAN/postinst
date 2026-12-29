@@ -1,0 +1,106 @@
+#!/bin/sh
+# postinst for the song-finder .deb — runs as root after install/upgrade.
+# Best-effort throughout: a cosmetic step must never fail the install.
+
+SCHEMA_DIR=/usr/share/glib-2.0/schemas
+ICON_DIR=/usr/share/icons/hicolor
+PLUGIN_ID=song-finder-quick-setting
+
+# 1. Compile the system GSettings schemas so org.songfinder.SongFinder is
+#    available to the app and the quick-settings plugin.
+if command -v glib-compile-schemas >/dev/null 2>&1; then
+    glib-compile-schemas "$SCHEMA_DIR" >/dev/null 2>&1 || true
+fi
+
+# 2. Refresh the icon cache + desktop database so the drawer shows the app.
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t "$ICON_DIR" >/dev/null 2>&1 || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+fi
+
+# 3. Best-effort: enable the quick-settings tile for the installing user.
+#    The user is logged in during install, so their session bus / dconf is
+#    reachable. Read the current list, append the tile if absent, write it
+#    back as that user. Guarded so a failure can never wipe their other
+#    tiles or fail the install.
+enable_tile=0
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    uid=$(id -u "$SUDO_USER" 2>/dev/null || echo "")
+    if [ -n "$uid" ] && [ -d "/run/user/$uid" ]; then
+        rt="/run/user/$uid"
+        run_as_user() {
+            sudo -u "$SUDO_USER" env XDG_RUNTIME_DIR="$rt" \
+                DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus" "$@"
+        }
+        if cur=$(run_as_user gsettings get sm.puri.phosh.plugins quick-settings 2>/dev/null); then
+            case "$cur" in
+                *"$PLUGIN_ID"*)
+                    enable_tile=1 ;;
+                *)
+                    inner=$(printf '%s' "$cur" | sed 's/^\[//; s/\]$//')
+                    if [ -z "$inner" ]; then
+                        new="['$PLUGIN_ID']"
+                    else
+                        new="[$inner, '$PLUGIN_ID']"
+                    fi
+                    if run_as_user gsettings set sm.puri.phosh.plugins quick-settings "$new" 2>/dev/null; then
+                        enable_tile=1
+                    fi
+                    ;;
+            esac
+        fi
+    fi
+fi
+
+# 4. Migrate off a previous per-user (packaging/install.sh) install: its
+#    autostart entry + binary would race the system ones for the
+#    single-instance bus name, and its desktop entry / schema would shadow
+#    the system copies. Remove the specific Song Finder files (best-effort);
+#    they are reproducible via install.sh if ever needed. The log-out/in
+#    below then starts cleanly from the system autostart entry.
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    user_home=$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6)
+    if [ -n "$user_home" ] && [ -d "$user_home" ]; then
+        for f in \
+            "$user_home/.local/bin/song-finder" \
+            "$user_home/.local/share/applications/org.songfinder.SongFinder.desktop" \
+            "$user_home/.local/share/icons/hicolor/scalable/apps/org.songfinder.SongFinder.svg" \
+            "$user_home/.config/autostart/org.songfinder.SongFinder.desktop" \
+            "$user_home/.local/share/glib-2.0/schemas/org.songfinder.SongFinder.gschema.xml"; do
+            if [ -e "$f" ] && rm -f "$f"; then
+                echo "Removed per-user file (superseded by .deb): $f"
+            fi
+        done
+        user_schema_dir="$user_home/.local/share/glib-2.0/schemas"
+        if [ -d "$user_schema_dir" ] && command -v glib-compile-schemas >/dev/null 2>&1; then
+            sudo -u "$SUDO_USER" glib-compile-schemas "$user_schema_dir" >/dev/null 2>&1 || true
+        fi
+    fi
+fi
+
+# 5. Next steps.
+cat <<EOF
+
+============================================================
+ Song Finder installed.
+
+  - Starts headless at login (recognition + now-playing notification).
+  - Open from the app drawer, or long-press the quick-settings tile.
+  - Set your AudD API token in Settings (dashboard.audd.io, 300 free).
+
+  LOG OUT AND BACK IN so Phosh loads the quick-settings tile.
+============================================================
+
+EOF
+
+if [ "$enable_tile" -ne 1 ]; then
+    cat <<'EOF'
+ NOTE: could not auto-enable the quick-settings tile. Enable it manually:
+   gsettings set sm.puri.phosh.plugins quick-settings "[$(gsettings get sm.puri.phosh.plugins quick-settings | sed 's/^\[//; s/\]$//'), 'song-finder-quick-setting']"
+ then log out / in.
+EOF
+fi
+
+exit 0

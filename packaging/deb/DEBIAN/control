@@ -1,0 +1,14 @@
+Package: song-finder
+Version: 1.0.0
+Section: sound
+Priority: optional
+Architecture: arm64
+Maintainer: Colter Roche <17228929+croche2574@users.noreply.github.com>
+Depends: libgtk-4-1, libadwaita-1-0, libgtk-3-0t64, libphosh-0.45-0, pulseaudio-utils, libc6
+Description: Ambient song recognition for Phosh (FuriLabs FLX)
+ Recognizes songs playing nearby through the microphone using AudD
+ (Shazam-style constellation fingerprinting, mid-song capable), keeps a
+ list of identified tracks, and shows a persistent now-playing
+ notification. Ships a Phosh quick-settings tile to toggle listening
+ (long-press the tile to open the app). Audio is processed in RAM only
+ and never written to disk; only track metadata is stored.

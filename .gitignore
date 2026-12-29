@@ -15,3 +15,6 @@ songfinder/target/
 # project gitignores its byte-exact diff-engine calibration file, which
 # must never be committed). Keep generated-noise and proprietary
 # calibration artifacts out of history; keep evidence/state artifacts IN.
+
+# .deb build artifacts (regenerable via packaging/deb/build-deb.sh)
+packaging/deb/*.deb
