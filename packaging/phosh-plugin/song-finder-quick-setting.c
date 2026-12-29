@@ -88,7 +88,7 @@ on_long_pressed (gpointer user_data)
 
   (void)user_data;
 
-  app_info = g_desktop_app_info_new (SONG_FINDER_DESKTOP_ID);
+  app_info = (GAppInfo *) g_desktop_app_info_new (SONG_FINDER_DESKTOP_ID);
   if (app_info == NULL) {
     g_warning ("song-finder plugin: no .desktop for %s", SONG_FINDER_DESKTOP_ID);
     return;
