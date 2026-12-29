@@ -18,6 +18,7 @@
 #include "status-icon.h"
 
 #include <gio/gio.h>
+#include <gio/gdesktopappinfo.h>
 
 #define SONG_FINDER_SCHEMA        "org.songfinder.SongFinder"
 #define SONG_FINDER_LISTENING_KEY "listening"
