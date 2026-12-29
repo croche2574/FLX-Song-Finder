@@ -49,12 +49,24 @@ pub fn run(online: Arc<AtomicBool>) {
     // Only the FIRST activate honours this; later ones always show.
     let bg_pending = Cell::new(std::env::var_os("SONGFINDER_BACKGROUND").is_some());
 
+    // Notifier created up front so the glass-theme restart path can
+    // dismiss the now-playing card before exiting; build_ui shares it.
+    let notifier = Arc::new(Mutex::new(Notifier::new()));
+
+    // FuriOS glass theme: GTK4 reads ~/.config/gtk-4.0/gtk.css once at
+    // startup, so a glass toggle would not reach a running instance. Watch
+    // the glass GSettings keys and restart into the new theme. No-op off
+    // FuriOS (the io.furios.phosh.shell schema is absent there). Set up
+    // BEFORE the activate closure below moves window/notifier — the watcher
+    // holds independent Rc/Arc clones of the same objects.
+    spawn_glass_theme_watcher(window.clone(), notifier.clone());
+
     application.connect_activate(move |app| {
         // Build the engine + UI exactly once. (Bind the check first so the
         // temporary borrow is released before build_ui borrows mutably.)
         let needs_build = window.borrow().is_none();
         if needs_build {
-            build_ui(app, online.clone(), window.clone());
+            build_ui(app, online.clone(), window.clone(), notifier.clone());
         }
         // Present the window — unless this is the background autostart.
         // Cell::get/set take &self (interior mutability), so the closure
@@ -74,10 +86,152 @@ pub fn run(online: Arc<AtomicBool>) {
     application.run();
 }
 
+/// Watch the FuriOS "glass" theme settings and restart the app when they
+/// change, so the freshly written ~/.config/gtk-4.0/gtk.css is picked up.
+///
+/// Phosh rewrites that user CSS on every glass change, but GTK4 loads it
+/// exactly once at startup (the file's own header says "changes appear the
+/// next time an application is launched"). Without this, a running
+/// instance would keep the old theme until a manual restart / reboot.
+///
+/// No-op off FuriOS (where the io.furios.phosh.shell schema is absent),
+/// so the app simply does not auto-restart there.
+fn spawn_glass_theme_watcher(
+    window: Rc<RefCell<Option<libadwaita::ApplicationWindow>>>,
+    notifier: Arc<Mutex<Notifier>>,
+) {
+    // Guard: only FuriOS ships this schema. Constructing Settings without
+    // it would yield an invalid object, so check availability first.
+    let Some(source) = gio::SettingsSchemaSource::default() else {
+        return;
+    };
+    if source.lookup("io.furios.phosh.shell", true).is_none() {
+        return;
+    }
+
+    let glass = gio::Settings::new("io.furios.phosh.shell");
+
+    // Debounce: the glass appearance keys can change in quick succession
+    // (and Phosh rewrites gtk.css asynchronously after each). Record the
+    // deadline of the last relevant change; a 400 ms poll fires the
+    // restart once things settle AND Phosh has had time to write the CSS.
+    let restart_at = Rc::new(Cell::new(0u128));
+    glass.connect_changed(None, {
+        let restart_at = restart_at.clone();
+        move |_s: &gio::Settings, key: &str| {
+            // Only keys that feed the generated app stylesheet matter;
+            // ignore wallpaper / app-list / lock-screen keys so unrelated
+            // shell tweaks do not bounce the app.
+            let relevant = key.starts_with("glass-") || key == "accent-color-custom";
+            if relevant {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                restart_at.set(now + 1200);
+            }
+        }
+    });
+
+    glib::timeout_add_local(std::time::Duration::from_millis(400), move || {
+        let at = restart_at.get();
+        if at > 0 {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            if now >= at {
+                restart_for_theme(&window, &notifier);
+            }
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
+/// Restart into the (newly written) glass theme: dismiss the now-playing
+/// card, spawn a detached successor that waits for this process to release
+/// the single-instance bus name, then exit. The successor inherits the
+/// environment and re-reads ~/.config/gtk-4.0/gtk.css at its own startup.
+fn restart_for_theme(
+    window: &Rc<RefCell<Option<libadwaita::ApplicationWindow>>>,
+    notifier: &Arc<Mutex<Notifier>>,
+) {
+    // Preserve the user's view: a visible window comes back presented; a
+    // headless service stays headless (SONGFINDER_BACKGROUND gates the
+    // successor's first activate).
+    let was_visible = window
+        .borrow()
+        .as_ref()
+        .map(|w| w.is_visible())
+        .unwrap_or(false);
+
+    // Dismiss the persistent notification so the successor does not leave a
+    // duplicate banner behind. dismiss() blocks until the D-Bus removal is
+    // sent, so it completes before we exit.
+    notifier.lock().expect("notifier").dismiss();
+
+    let Ok(exe) = std::env::current_exe() else {
+        log::error!("glass-theme restart: cannot resolve own executable");
+        return;
+    };
+
+    // Successor: new session (setsid) so it survives this process's exit,
+    // waits for this process to release the single-instance bus name, then
+    // execs in place of the shell. SONGFINDER_BACKGROUND mirrors the
+    // current visibility. The wait is CAPPED: `kill -0` keeps succeeding
+    // while a zombie of this pid lingers (unreaped by its parent), so we
+    // give up after ~3 s and proceed anyway — by then this process is
+    // certainly dead (a zombie holds no bus name), so the successor can
+    // safely claim it.
+    let script = format!(
+        "for i in $(seq 1 30); do kill -0 {} 2>/dev/null || break; sleep 0.1; done; exec {}",
+        std::process::id(),
+        shell_escape(&exe.to_string_lossy()),
+    );
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c").arg(&script);
+    if was_visible {
+        cmd.env_remove("SONGFINDER_BACKGROUND");
+    } else {
+        cmd.env("SONGFINDER_BACKGROUND", "1");
+    }
+    // Detach into a new session so the successor is not killed if this
+    // process is a session/group leader or its terminal goes away.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: pre_exec runs the closure in the forked child between
+        // fork() and exec(); setsid(2) is async-signal-safe and exactly
+        // what we want there (new session => survives this process exit).
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    match cmd.spawn() {
+        Ok(_) => {
+            log::info!("glass theme changed — restarting into the new theme");
+            // Exit now; the successor takes over a moment later.
+            std::process::exit(0);
+        }
+        Err(e) => {
+            log::error!("glass-theme restart: failed to spawn successor: {e}");
+        }
+    }
+}
+
+/// Minimal POSIX shell single-quote escaping (for the exe path).
+fn shell_escape(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 fn build_ui(
     app: &libadwaita::Application,
     online: Arc<AtomicBool>,
     window_cell: Rc<RefCell<Option<libadwaita::ApplicationWindow>>>,
+    notifier: Arc<Mutex<Notifier>>,
 ) {
     let settings = settings::load();
     let store = store::Store::open(store::default_path()).expect("open store");
@@ -98,10 +252,9 @@ fn build_ui(
     }));
     let lookup_cfg = Arc::new(Mutex::new(LookupConfig::from_settings(&settings)));
 
-    // The now-playing notifier. Created early so BOTH the settings-change
-    // handler (below) and the event drain can reach it. Shared behind
-    // Arc<Mutex> so closures stay Fn.
-    let notifier = Arc::new(Mutex::new(Notifier::new()));
+    // The now-playing notifier is passed in (created in run() so the
+    // glass-theme restart path can dismiss it before exiting). Shared
+    // behind Arc<Mutex> so the closures below stay Fn.
 
     // RAM channel carrying WAV clips from the analysis loop to the lookup
     // worker. Audio travels in memory only — it is never written to disk.
