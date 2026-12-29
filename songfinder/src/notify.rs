@@ -25,12 +25,18 @@ impl Notifier {
     }
 
     /// Update (or create) the now-playing notification, in place.
-    pub fn update_now_playing(&mut self, body: &str) {
-        // Already showing: mutate the body and re-post under the same id
+    ///
+    /// `text` goes in the SUMMARY (the title position), not the body: with
+    /// lock-screen privacy on, Phosh shows the app name + summary and hides
+    /// the body, so the summary is the only place the song name can appear
+    /// while the phone is locked. The app name is set to "Song Finder" so
+    /// the top line reads cleanly too.
+    pub fn update_now_playing(&mut self, text: &str) {
+        // Already showing: mutate the summary and re-post under the same id
         // (the server replaces the old one — no pile-up). DerefMut gives
         // access to the inner Notification's builder methods.
         if let Some(h) = self.handle.as_mut() {
-            h.body(body);
+            h.summary(text);
             if let Err(e) = h.update() {
                 log::warn!("notification update failed: {e}");
             }
@@ -38,8 +44,8 @@ impl Notifier {
         }
         // First time: show it and keep the handle for future updates.
         let mut n = Notification::new();
-        n.summary("Song Finder")
-            .body(body)
+        n.appname("Song Finder")
+            .summary(text)
             .icon("audio-x-generic");
         match n.show() {
             Ok(h) => self.handle = Some(h),
