@@ -79,16 +79,32 @@ on_clicked (PhoshSongFinderQuickSetting *self)
 /* Long-press (or right-click) -> launch the Song Finder app. Connected
  * programmatically (NOT via the UI template) so a binding hiccup here can
  * never stop the tile itself from loading. Needs no tile instance: the app
- * is launched by its desktop id. */
+ * is launched by its desktop id.
+ *
+ * Lookup: g_desktop_app_info_new() searches ONLY the system XDG_DATA_DIRS
+ * (/usr/share/applications), so it returns NULL for a per-user install in
+ * ~/.local/share/applications (XDG_DATA_HOME) — exactly where
+ * packaging/install.sh puts the entry. That made every long-press bail with
+ * "no .desktop" (seen in the Phosh journal). Instead look the entry up by ID
+ * the way the app drawer does (that search covers XDG_DATA_HOME too), and
+ * fall back to the explicit per-user path so the tile works either way. */
 static void
 on_long_pressed (gpointer user_data)
 {
-  GAppInfo *app_info;
+  GAppInfo *app_info = NULL;
   GError *error = NULL;
 
   (void)user_data;
 
-  app_info = (GAppInfo *) g_desktop_app_info_new (SONG_FINDER_DESKTOP_ID);
+  app_info = g_app_info_get_default_for_id (SONG_FINDER_DESKTOP_ID, NULL);
+  if (app_info == NULL) {
+    g_autofree char *path =
+        g_build_filename (g_get_user_data_dir (), "applications",
+                          SONG_FINDER_DESKTOP_ID ".desktop", NULL);
+    if (g_file_test (path, G_FILE_TEST_EXISTS))
+      app_info = g_desktop_app_info_new_from_filename (path);
+  }
+
   if (app_info == NULL) {
     g_warning ("song-finder plugin: no .desktop for %s", SONG_FINDER_DESKTOP_ID);
     return;
