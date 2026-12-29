@@ -67,6 +67,16 @@ sed "s|^Exec=song-finder$|Exec=env SONGFINDER_BACKGROUND=1 $app_exec|" \
     "$desktop_src" > "$desktop_tmp"
 install -Dm644 "$desktop_tmp" \
     "$HOME/.config/autostart/org.songfinder.SongFinder.desktop"
+
+# D-Bus activation service (~/.local/share/dbus-1/services): with
+# DBusActivatable=true in the .desktop, drawer / QS / notification launches
+# route Activate to the running instance instead of exec'ing a duplicate
+# that would linger. Exec is rewritten to the per-user binary path.
+mkdir -p "$HOME/.local/share/dbus-1/services"
+sed "s|^Exec=song-finder$|Exec=$app_exec|" \
+    "$app_dir/data/org.songfinder.SongFinder.service" \
+    > "$HOME/.local/share/dbus-1/services/org.songfinder.SongFinder.service"
+
 rm -f "$desktop_tmp"
 
 echo "==> Done."

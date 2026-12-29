@@ -43,6 +43,7 @@ mkdir -p "$PKG/DEBIAN"
 mkdir -p "$PKG/usr/bin"
 mkdir -p "$PKG/usr/share/glib-2.0/schemas"
 mkdir -p "$PKG/usr/share/applications"
+mkdir -p "$PKG/usr/share/dbus-1/services"
 mkdir -p "$PKG/usr/share/icons/hicolor/scalable/apps"
 mkdir -p "$PKG/etc/xdg/autostart"
 mkdir -p "$PKG/usr/lib/$MULTIARCH/phosh/plugins"
@@ -59,6 +60,12 @@ install -Dm644 "$app_dir/data/org.songfinder.SongFinder.svg" \
 sed "s|^Exec=song-finder$|Exec=/usr/bin/song-finder|" \
     "$app_dir/data/org.songfinder.SongFinder.desktop" \
     > "$PKG/usr/share/applications/org.songfinder.SongFinder.desktop"
+# D-Bus activation service — absolute Exec. With DBusActivatable=true in the
+# .desktop, launches route Activate to the running instance (single instance)
+# instead of exec'ing a duplicate that would linger.
+sed "s|^Exec=song-finder$|Exec=/usr/bin/song-finder|" \
+    "$app_dir/data/org.songfinder.SongFinder.service" \
+    > "$PKG/usr/share/dbus-1/services/org.songfinder.SongFinder.service"
 # system-wide headless autostart
 sed "s|^Exec=song-finder$|Exec=env SONGFINDER_BACKGROUND=1 /usr/bin/song-finder|" \
     "$app_dir/data/org.songfinder.SongFinder.desktop" \

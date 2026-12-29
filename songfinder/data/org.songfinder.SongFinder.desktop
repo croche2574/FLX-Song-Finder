@@ -6,6 +6,12 @@ Icon=org.songfinder.SongFinder
 Terminal=false
 Type=Application
 Categories=AudioVideo;Audio;
+# Single instance: launch via D-Bus activation so a drawer/QS/notification
+# launch routes Activate to the already-running instance instead of exec'ing
+# a duplicate that would otherwise linger (GApplication remote instances do
+# not reliably exit on this GLib). Requires the matching
+# org.songfinder.SongFinder.service in /usr/share/dbus-1/services.
+DBusActivatable=true
 # Autostart: the app must be running to watch the quick-settings toggle.
 X-GNOME-Autostart-enabled=true
 # Phosh app drawer form factor

@@ -1,0 +1,10 @@
+[D-BUS Service]
+# Single-instance D-Bus activation. With DBusActivatable=true in the
+# .desktop, drawer / quick-settings / notification launches call
+# org.songfinder.SongFinder.Activate, which the bus routes to the
+# already-running instance — or starts this Exec if none is running.
+# Without this, every launch exec'd a new process and GApplication remote
+# instances do not reliably exit on this GLib, so duplicates piled up.
+# Exec is rewritten to an absolute path by build-deb.sh / install.sh.
+Name=org.songfinder.SongFinder
+Exec=song-finder
