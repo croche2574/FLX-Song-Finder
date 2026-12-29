@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Song Finder app icon (temporary). A white eighth note on a blue→violet
+  rounded square — the universal "music" symbol, recognizable at drawer
+  size. Scalable SVG; the icon theme (librsvg) renders it at any size.
+  Replace with a designed icon when one is available.
+-->
+<svg width="128" height="128" viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#62a0ea"/>
+      <stop offset="1" stop-color="#9141ac"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)"/>
+  <g fill="#ffffff">
+    <!-- note head (tilted) -->
+    <ellipse cx="50" cy="88" rx="17" ry="12.5" transform="rotate(-18 50 88)"/>
+    <!-- stem -->
+    <rect x="61" y="30" width="7.5" height="62" rx="3.5"/>
+    <!-- flag -->
+    <path d="M 68.5 30 C 88 35 99 48 94 69 C 91.5 55 83 46.5 68.5 44.5 Z"/>
+  </g>
+</svg>

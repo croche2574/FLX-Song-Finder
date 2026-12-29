@@ -1,8 +1,8 @@
 [Desktop Entry]
 Name=Song Finder
-Comment=Recognize songs playing nearby (AcoustID)
+Comment=Recognize songs playing nearby (AudD)
 Exec=song-finder
-Icon=audio-x-generic
+Icon=org.songfinder.SongFinder
 Terminal=false
 Type=Application
 Categories=AudioVideo;Audio;

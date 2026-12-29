@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # Song Finder — per-user (dev) install for Phosh/FuriOS.
 #
-# Installs: the binary, the GSettings schema (compiled), the .desktop file
-# (app drawer), and an autostart entry so the app is running (and watching
-# the `listening` toggle) after boot.
+# Installs: the binary, the GSettings schema (compiled), the app icon, the
+# .desktop file (app drawer) and an autostart entry so the app is running
+# (and watching the `listening` toggle) after boot.
 #
 # System-wide install (sudo, /usr/...): same steps with root paths; a .deb
 # packaging (postinst: glib-compile-schemas) is the release-grade option —
 # tracked as future work.
 #
-# Build deps (Debian/FuriOS): rustc+cargo, libgtk-4-dev, libadwaita-1-dev,
-# libpipewire-0.3-dev, libchromaprint-dev, (cc/cargo handle the rest;
-# SQLite is crate-bundled). Runtime deps: libchromaprint1 (Debian).
+# Build deps (Debian/FuriOS): rustc+cargo (>=1.92), libgtk-4-dev,
+# libadwaita-1-dev. (cc/cargo handle the rest; SQLite is crate-bundled;
+# audio capture shells out to `parec`, recognition is AudD over HTTPS — no
+# native audio/fingerprint libs.) Runtime deps: libgtk-4-0, libadwaita-1-0,
+# pulseaudio-utils (parec). See songfinder/Cargo.toml.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && cd .. && pwd)"
@@ -33,16 +35,31 @@ install -Dm644 "$app_dir/data/org.songfinder.SongFinder.gschema.xml" \
     "$schema_dir/org.songfinder.SongFinder.gschema.xml"
 glib-compile-schemas "$schema_dir"
 
+echo "==> Installing app icon…"
+icon_dir="$HOME/.local/share/icons/hicolor/scalable/apps"
+install -Dm644 "$app_dir/data/org.songfinder.SongFinder.svg" \
+    "$icon_dir/org.songfinder.SongFinder.svg"
+# Nudge the icon cache so the drawer picks the new icon up without a relog
+# (harmless if it declines to cache the user hicolor dir).
+gtk-update-icon-cache -f "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+
 echo "==> Installing desktop entry + autostart…"
-install -Dm644 "$app_dir/data/org.songfinder.SongFinder.desktop" \
+# Rewrite Exec to an ABSOLUTE path: the app drawer's launcher does not
+# guarantee ~/.local/bin is on its PATH, so a bare `Exec=song-finder` can
+# silently fail to launch.
+desktop_src="$app_dir/data/org.songfinder.SongFinder.desktop"
+desktop_tmp="$(mktemp)"
+sed "s|^Exec=song-finder$|Exec=$HOME/.local/bin/song-finder|" \
+    "$desktop_src" > "$desktop_tmp"
+install -Dm644 "$desktop_tmp" \
     "$HOME/.local/share/applications/org.songfinder.SongFinder.desktop"
 mkdir -p "$HOME/.config/autostart"
-install -Dm644 "$app_dir/data/org.songfinder.SongFinder.desktop" \
+install -Dm644 "$desktop_tmp" \
     "$HOME/.config/autostart/org.songfinder.SongFinder.desktop"
+rm -f "$desktop_tmp"
 
 echo "==> Done."
-echo "    Run now:        song-finder"
-echo "    Quick-settings: see packaging/phosh-plugin/README.md (template —"
-echo "                    finalize against the device's Phosh version)"
-echo "    First run:      set the AcoustID app + user keys in Settings"
-echo "                    (user key REQUIRED for lookups since 2027-01-01)."
+echo "    Open it:        find \"Song Finder\" in the app drawer, or run: song-finder"
+echo "    Quick-settings: see packaging/phosh-plugin/README.md"
+echo "    First run:      set your AudD API token in Settings -> AudD"
+echo "                    (free tier at dashboard.audd.io, 300 requests)."
