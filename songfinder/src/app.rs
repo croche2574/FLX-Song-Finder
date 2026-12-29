@@ -16,7 +16,10 @@ use crate::engine::{self, EngineCmd, EngineEvent, EngineParams, EventSink, Looku
 use crate::{notify::Notifier, settings, store};
 use libadwaita::prelude::*;
 use gtk4::gio;
+use gtk4::gio::prelude::ApplicationExtManual; // for .hold()
 use gtk4::glib;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc, Mutex};
 
@@ -24,11 +27,58 @@ pub fn run(online: Arc<AtomicBool>) {
     let application = libadwaita::Application::builder()
         .application_id("org.songfinder.SongFinder")
         .build();
-    application.connect_activate(move |app| build_ui(app, online.clone()));
+
+    // Background service: HOLD the application so it keeps running
+    // (recognition engine + now-playing notification) after the window is
+    // closed. The guard releases the hold on drop, so it must outlive
+    // run() — binding it to a local keeps it alive for the whole session.
+    let _hold = application.hold();
+
+    // The window + engine are built ONCE (on the first activate) and then
+    // shown/hidden. The window handle is cached here so later activates
+    // can re-present it instead of rebuilding (which would restart the
+    // engine). Rc<RefCell> because GTK windows are !Send and the activate
+    // closure runs on the main thread (connect_activate has no Send bound).
+    let window: Rc<RefCell<Option<libadwaita::ApplicationWindow>>> =
+        Rc::new(RefCell::new(None));
+
+    // Background mode: the autostart entry sets SONGFINDER_BACKGROUND=1,
+    // so at login the app starts headless (engine + notification only, no
+    // window). On-demand launches (drawer icon, QS-tile long-press,
+    // notification activation) do NOT set it, so they present the window.
+    // Only the FIRST activate honours this; later ones always show.
+    let bg_pending = Cell::new(std::env::var_os("SONGFINDER_BACKGROUND").is_some());
+
+    application.connect_activate(move |app| {
+        // Build the engine + UI exactly once. (Bind the check first so the
+        // temporary borrow is released before build_ui borrows mutably.)
+        let needs_build = window.borrow().is_none();
+        if needs_build {
+            build_ui(app, online.clone(), window.clone());
+        }
+        // Present the window — unless this is the background autostart.
+        // Cell::get/set take &self (interior mutability), so the closure
+        // stays an Fn; Cell::take would need &mut and force FnMut.
+        let was_background = bg_pending.get();
+        bg_pending.set(false);
+        if !was_background {
+            // Clone the handle out first so no RefCell borrow is held
+            // across present().
+            let cached = window.borrow().clone();
+            if let Some(win) = cached {
+                win.present();
+            }
+        }
+    });
+
     application.run();
 }
 
-fn build_ui(app: &libadwaita::Application, online: Arc<AtomicBool>) {
+fn build_ui(
+    app: &libadwaita::Application,
+    online: Arc<AtomicBool>,
+    window_cell: Rc<RefCell<Option<libadwaita::ApplicationWindow>>>,
+) {
     let settings = settings::load();
     let store = store::Store::open(store::default_path()).expect("open store");
 
@@ -275,7 +325,19 @@ fn build_ui(app: &libadwaita::Application, online: Arc<AtomicBool>) {
         glib::ControlFlow::Continue
     });
 
-    window.present();
+    // Hide instead of destroy when the user closes the window: this is a
+    // background service, so the window must survive to be re-presented on
+    // the next activate (drawer icon / QS-tile long-press / notification).
+    // Propagation::Stop keeps GTK from destroying it.
+    window.connect_close_request(|win| {
+        win.set_visible(false);
+        glib::Propagation::Stop
+    });
+
+    // Cache the window for later activates. Do NOT present here — the
+    // activate handler decides whether to show it (a background autostart
+    // stays headless).
+    *window_cell.borrow_mut() = Some(window);
 }
 
 fn add_track_row(list: &gtk4::ListBox, t: &store::IdentifiedTrack) {

@@ -48,12 +48,23 @@ echo "==> Installing desktop entry + autostart…"
 # guarantee ~/.local/bin is on its PATH, so a bare `Exec=song-finder` can
 # silently fail to launch.
 desktop_src="$app_dir/data/org.songfinder.SongFinder.desktop"
+app_exec="$HOME/.local/bin/song-finder"
 desktop_tmp="$(mktemp)"
-sed "s|^Exec=song-finder$|Exec=$HOME/.local/bin/song-finder|" \
+
+# App-drawer entry: a plain launch shows the window.
+sed "s|^Exec=song-finder$|Exec=$app_exec|" \
     "$desktop_src" > "$desktop_tmp"
 install -Dm644 "$desktop_tmp" \
     "$HOME/.local/share/applications/org.songfinder.SongFinder.desktop"
+
+# Autostart entry: launch HEADLESS (SONGFINDER_BACKGROUND=1) so login
+# starts the recognition service + now-playing notification without
+# popping a window. The window appears on demand (drawer icon, QS-tile
+# long-press, notification activation) — those activate the running
+# instance, which then presents the window.
 mkdir -p "$HOME/.config/autostart"
+sed "s|^Exec=song-finder$|Exec=env SONGFINDER_BACKGROUND=1 $app_exec|" \
+    "$desktop_src" > "$desktop_tmp"
 install -Dm644 "$desktop_tmp" \
     "$HOME/.config/autostart/org.songfinder.SongFinder.desktop"
 rm -f "$desktop_tmp"
