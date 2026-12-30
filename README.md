@@ -15,6 +15,29 @@ Governance (proposals, reports, command classification): `AGENT_GUIDE.md`
 (agent entry point) and `USER_GUIDE.md` (operator quick-start). This README
 is the app project's front page.
 
+## Screenshots
+
+| Main window — listening, newest-first identified list | Lock-screen now-playing notification |
+|---|---|
+| ![Song Finder main window](docs/screenshots/app-main-listening.png) | ![Lock-screen now-playing notification](docs/screenshots/lock-screen-notification.png) |
+
+The persistent now-playing notification stays visible on the lock screen while
+listening; more screenshots live in [`docs/screenshots/`](docs/screenshots/).
+
+## Install
+
+Grab the latest `song-finder_*_arm64.deb` from
+[GitHub Releases](https://github.com/croche2574/FLX-Song-Finder/releases) and,
+on the phone:
+
+```bash
+sudo apt install ./song-finder_1.2.1_arm64.deb
+```
+
+Then log out / in so Phosh loads the quick-settings tile. **You need an AudD
+API token** (free tier at dashboard.audd.io) for recognition to work — see the
+release notes for details.
+
 ## Requirements → design
 
 | Requirement (operator) | Where it's addressed |
@@ -71,7 +94,7 @@ main thread: AdwApplication — stays alive after the window closes
              + one persistent libnotify now-playing card     app.rs, notify.rs
 ```
 
-## Status (2026-12-29)
+## Status (2026-12-30)
 
 **Working on a real FuriPhone FLX1** (FuriOS forky 14.0). Verified on device:
 
@@ -104,7 +127,7 @@ Not yet verified / open:
 ```bash
 cd ~/FLX-Song-Finder
 bash packaging/deb/build-deb.sh        # builds app + plugin + .deb (on the phone)
-sudo apt install ./packaging/deb/song-finder_1.0.0_arm64.deb
+sudo apt install ./packaging/deb/song-finder_1.2.1_arm64.deb
 # then log out / in so Phosh loads the quick-settings tile
 ```
 
