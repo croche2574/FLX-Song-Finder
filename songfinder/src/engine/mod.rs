@@ -29,12 +29,61 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Minimum interval between AudD requests triggered by song-CHANGE detection
-/// while music plays continuously. The change detector misfires on this
-/// device's quiet mic (~every 10 s), so change-triggered captures are
-/// throttled to bound the request budget. Track starts (a genuine new track
-/// after silence) bypass this — see analysis_loop.
+/// Base interval between AudD requests triggered by song-CHANGE detection
+/// while music plays continuously. The change detector misfires badly on this
+/// device's quiet mic (measured ~52 TrackChanged vs 4 genuine TrackStart in a
+/// 12-minute window), so change-triggered captures are throttled — and the
+/// throttle ADAPTS: every change query that returns a song we already
+/// identified doubles the spacing (capped at MAX_CHANGE_BACKOFF), and a
+/// genuinely new identification resets it to this base. Track starts (a
+/// genuine new track after silence) bypass the throttle entirely — see
+/// analysis_loop.
 const MIN_QUERY_INTERVAL: Duration = Duration::from_secs(60);
+/// Upper bound on the adaptive change-query back-off (10 min). Caps how sparse
+/// the queries get during one long continuous track.
+const MAX_CHANGE_BACKOFF: Duration = Duration::from_secs(600);
+
+/// Adaptive throttle for change-triggered AudD queries, shared between the
+/// analysis loop (reads `current()` before sending a change clip) and the
+/// lookup worker (calls `reset()` / `penalize()` from the recognition result).
+///
+/// Rationale: the song-change detector cannot reliably tell "same song" from
+/// "new song" on this mic, so it fires constantly. Rather than trust it, we
+/// let the AUDD RESULTS drive the budget — a query that keeps returning the
+/// same track backs off exponentially; a new track resets the back-off so a
+/// real (even gapless) change is picked up promptly afterwards.
+#[derive(Debug)]
+pub struct ChangeBackoff {
+    interval: Mutex<Duration>,
+}
+
+impl ChangeBackoff {
+    pub fn new() -> Self {
+        ChangeBackoff {
+            interval: Mutex::new(MIN_QUERY_INTERVAL),
+        }
+    }
+    /// Current minimum spacing between change-triggered queries.
+    pub fn current(&self) -> Duration {
+        *self.interval.lock().expect("backoff lock")
+    }
+    /// A new song was identified — snap back to the base interval.
+    pub fn reset(&self) {
+        *self.interval.lock().expect("backoff lock") = MIN_QUERY_INTERVAL;
+    }
+    /// A change query returned a track we already had — double the spacing,
+    /// capped at MAX_CHANGE_BACKOFF.
+    pub fn penalize(&self) {
+        let mut g = self.interval.lock().expect("backoff lock");
+        *g = (*g * 2).min(MAX_CHANGE_BACKOFF);
+    }
+}
+
+impl Default for ChangeBackoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Events the engine emits for the UI / notification layer.
 #[derive(Debug, Clone)]
@@ -54,7 +103,6 @@ pub enum EngineEvent {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EngineCmd {
     Listen(bool),
-    Shutdown,
 }
 
 /// Thread-safe event emitter (wraps the channel sender).
@@ -101,6 +149,7 @@ pub fn spawn_supervisor(
     sink: EventSink,
     params: Arc<Mutex<EngineParams>>,
     audd_tx: mpsc::Sender<Vec<u8>>,
+    backoff: Arc<ChangeBackoff>,
 ) {
     let mut pipeline: Option<Pipeline> = None;
 
@@ -108,7 +157,7 @@ pub fn spawn_supervisor(
         match cmd_rx.recv() {
             Ok(EngineCmd::Listen(true)) => {
                 if pipeline.is_none() {
-                    match start_pipeline(&sink, &params, audd_tx.clone()) {
+                    match start_pipeline(&sink, &params, audd_tx.clone(), backoff.clone()) {
                         Ok(p) => {
                             log::info!("engine: pipeline started");
                             pipeline = Some(p);
@@ -129,7 +178,9 @@ pub fn spawn_supervisor(
                     sink.emit(EngineEvent::Status("Stopped.".into()));
                 }
             }
-            Ok(EngineCmd::Shutdown) | Err(_) => {
+            // Channel disconnected (the app is exiting): tear down the
+            // pipeline and stop.
+            Err(_) => {
                 if let Some(p) = pipeline.take() {
                     p.stop();
                 }
@@ -161,6 +212,7 @@ fn start_pipeline(
     sink: &EventSink,
     params: &Arc<Mutex<EngineParams>>,
     audd_tx: mpsc::Sender<Vec<u8>>,
+    backoff: Arc<ChangeBackoff>,
 ) -> Result<Pipeline, String> {
     let (chunk_tx, chunk_rx) = mpsc::channel::<Vec<i16>>();
     let capture = capture::start_mic(chunk_tx)?;
@@ -170,7 +222,7 @@ fn start_pipeline(
     let params_snap = params.lock().expect("params lock").clone();
 
     let analysis = std::thread::spawn(move || {
-        analysis_loop(chunk_rx, ctrl_rx, sink2, params_snap, audd_tx);
+        analysis_loop(chunk_rx, ctrl_rx, sink2, params_snap, audd_tx, backoff);
     });
 
     sink.emit(EngineEvent::Status("Listening for music…".into()));
@@ -188,6 +240,7 @@ fn analysis_loop(
     sink: EventSink,
     params: EngineParams,
     audd_tx: mpsc::Sender<Vec<u8>>,
+    backoff: Arc<ChangeBackoff>,
 ) {
     let mut gate = gate::Gate::new(&gate::GateConfig::from_sensitivity(
         params.gate_sensitivity,
@@ -218,7 +271,6 @@ fn analysis_loop(
 
         for action in gate.push_chunk(&samples) {
             match action {
-                gate::GateAction::Nothing => {}
                 gate::GateAction::MicSilence => {
                     if !mic_silence_reported {
                         mic_silence_reported = true;
@@ -255,14 +307,18 @@ fn analysis_loop(
             let min_samples = (12.0 * gate.sample_rate() as f64) as u64;
             if available >= min_samples {
                 pending_start = None;
-                // Dedup throttle: change-triggered captures go out at most
-                // once per MIN_QUERY_INTERVAL; track starts always go.
+                // Adaptive throttle: change-triggered captures go out at most
+                // once per the CURRENT back-off interval (which grows when
+                // queries keep returning the same song, resets on a new one).
+                // Track starts (priority) always bypass this.
                 if !pending_priority {
                     if let Some(lq) = last_query {
-                        if lq.elapsed() < MIN_QUERY_INTERVAL {
+                        let interval = backoff.current();
+                        if lq.elapsed() < interval {
                             log::debug!(
-                                "change-capture throttled ({:?} since last query)",
-                                lq.elapsed()
+                                "change-capture throttled ({:?} since last query, back-off {:?})",
+                                lq.elapsed(),
+                                interval
                             );
                             continue;
                         }
@@ -301,6 +357,7 @@ pub fn spawn_lookup_worker(
     sink: EventSink,
     cfg: Arc<Mutex<LookupConfig>>,
     audd_rx: mpsc::Receiver<Vec<u8>>,
+    backoff: Arc<ChangeBackoff>,
 ) {
     std::thread::spawn(move || {
         let store = match Store::open(store::default_path()) {
@@ -338,12 +395,16 @@ pub fn spawn_lookup_worker(
                         track.timecode.as_deref().unwrap_or("?")
                     );
                     // Result dedup: don't re-add the same song within the
-                    // cooldown — it's just the one still playing.
+                    // cooldown — it's just the one still playing. This is also
+                    // the signal that drives the adaptive change-query
+                    // back-off: a repeat means the change detector false-fired,
+                    // so we space the next change query further out.
                     if store.identified_recent(&track.artist, &track.title, cooldown) {
                         log::info!(
                             "dedup: '{}' already identified recently — skipped",
                             track.title
                         );
+                        backoff.penalize();
                         sink.emit(EngineEvent::Note(
                             "Same track as a recent identification — skipped (dedup).".into(),
                         ));
@@ -354,13 +415,16 @@ pub fn spawn_lookup_worker(
                             album: track.album,
                             // AudD returns a definitive match (no 0..1 score).
                             score: 1.0,
-                            acoustid: None,
-                            mbid: None,
-                            fp_key: String::new(),
                             source: "audd".into(),
                         };
                         match store.insert_identified(&new) {
-                            Ok(t) => sink.emit(EngineEvent::TrackIdentified(t)),
+                            Ok(t) => {
+                                // A genuinely new track: reset the change-query
+                                // back-off so the next (even gapless) change is
+                                // picked up promptly.
+                                backoff.reset();
+                                sink.emit(EngineEvent::TrackIdentified(t));
+                            }
                             Err(e) => log::error!("store insert failed: {e}"),
                         }
                     }

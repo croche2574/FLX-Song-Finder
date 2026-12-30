@@ -34,10 +34,8 @@ pub struct AuddTrack {
     pub artist: String,
     pub title: String,
     pub album: Option<String>,
-    pub release_date: Option<String>,
     /// Where in the track the clip matched (e.g. "01:58").
     pub timecode: Option<String>,
-    pub song_link: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -56,11 +54,7 @@ struct AuddResultFields {
     #[serde(default)]
     album: Option<String>,
     #[serde(default)]
-    release_date: Option<String>,
-    #[serde(default)]
     timecode: Option<String>,
-    #[serde(default)]
-    song_link: Option<String>,
 }
 
 /// Perform one recognition. Blocking — call from the lookup worker thread
@@ -97,9 +91,7 @@ pub fn recognize(token: &str, wav: &[u8]) -> Result<Option<AuddTrack>, String> {
             artist: r.artist.unwrap_or_else(|| "Unknown artist".into()),
             title,
             album: r.album,
-            release_date: r.release_date,
             timecode: r.timecode,
-            song_link: r.song_link,
         })
     }))
 }

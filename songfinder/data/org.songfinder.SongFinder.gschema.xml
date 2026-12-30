@@ -48,14 +48,6 @@
       request budget when the same song plays for a while.</description>
     </key>
 
-    <key name="capture-source" type="s">
-      <default>'mic'</default>
-      <summary>Audio source</summary>
-      <description>'mic' (default; hardware microphone). 'playback' is
-      reserved for the optional PipeWire sink-monitor mode
-      (research/detection-strategies.md option 4).</description>
-    </key>
-
     <key name="ring-secs" type="i">
       <default>45</default>
       <range min="10" max="120"/>

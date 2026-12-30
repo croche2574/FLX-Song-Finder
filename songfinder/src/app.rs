@@ -292,15 +292,22 @@ fn build_ui(
     // worker. Audio travels in memory only — it is never written to disk.
     let (audd_tx, audd_rx) = mpsc::channel::<Vec<u8>>();
 
+    // Adaptive change-query back-off, shared between the analysis loop
+    // (throttles change-triggered captures) and the lookup worker (adjusts
+    // it from recognition results: new song → reset, repeat → back off).
+    let backoff = Arc::new(engine::ChangeBackoff::new());
     {
         // Supervisor: owns the capture/analysis pipeline lifetime.
         let sink = sink.clone();
         let params = params.clone();
-        std::thread::spawn(move || engine::spawn_supervisor(cmd_rx, sink, params, audd_tx));
+        let backoff = backoff.clone();
+        std::thread::spawn(move || {
+            engine::spawn_supervisor(cmd_rx, sink, params, audd_tx, backoff)
+        });
     }
     // Lookup worker: lives for the app's whole lifetime, identifies clips
     // via AudD when online.
-    engine::spawn_lookup_worker(online, sink.clone(), lookup_cfg.clone(), audd_rx);
+    engine::spawn_lookup_worker(online, sink.clone(), lookup_cfg.clone(), audd_rx, backoff);
 
     // React to ANY change of the settings (in-app switch, quick-settings
     // plugin tile, or another process): restart/stop the engine and refresh
@@ -312,7 +319,10 @@ fn build_ui(
         let notifier = notifier.clone();
         move |s: &gio::Settings, key: &str| {
             let listening = s.boolean("listening");
-            let _ = cmd_tx.send(EngineCmd::Listen(listening));
+            // Refresh the shared snapshots on every change. (The lookup
+            // worker re-reads its config per attempt, so token/cooldown edits
+            // apply live; gate params are snapshotted at pipeline start — see
+            // the restart below.)
             {
                 let mut p = params.lock().expect("params lock");
                 p.gate_sensitivity = s.double("gate-sensitivity");
@@ -323,18 +333,33 @@ fn build_ui(
                 c.audd_token = s.string("audd-token").to_string();
                 c.dedup_cooldown_secs = s.int("dedup-cooldown-secs") as i64;
             }
-            // React to the listening toggle: show (or dismiss) the
-            // now-playing notification. GSettings 'changed' only fires on
-            // an actual value change, so key == "listening" means it
-            // flipped. On -> re-show "Listening for music…" (the keepalive
-            // timer then holds it up); off -> dismiss it.
-            if key == "listening" {
-                let mut n = notifier.lock().expect("notifier");
-                if listening {
-                    n.update_now_playing("Listening for music…", "");
-                } else {
-                    n.dismiss();
+            match key {
+                // Master toggle: start/stop the engine and show (or dismiss)
+                // the now-playing notification. GSettings 'changed' only fires
+                // on an actual value change, so this key means it flipped.
+                "listening" => {
+                    let _ = cmd_tx.send(EngineCmd::Listen(listening));
+                    let mut n = notifier.lock().expect("notifier");
+                    if listening {
+                        n.update_now_playing("Listening for music…", "");
+                    } else {
+                        n.dismiss();
+                    }
                 }
+                // gate-sensitivity / ring-secs are only read when the pipeline
+                // starts, so restart it to apply an edit immediately while
+                // listening (a brief capture blip; these are rare tuning
+                // actions). Without this the sliders do nothing until the
+                // next listening toggle.
+                "gate-sensitivity" | "ring-secs" => {
+                    if listening {
+                        let _ = cmd_tx.send(EngineCmd::Listen(false));
+                        let _ = cmd_tx.send(EngineCmd::Listen(true));
+                    }
+                }
+                // audd-token / dedup-cooldown-secs: the config refresh above
+                // is sufficient (the worker reads them per attempt).
+                _ => {}
             }
         }
     });
@@ -454,7 +479,7 @@ fn build_ui(
                 Ok(_) => {
                     let msg = format!("Exported {count} track(s) to {}", path.display());
                     status.set_text(&msg);
-                    notifier.lock().expect("notifier").warn(&msg);
+                    notifier.lock().expect("notifier").notice(&msg);
                 }
                 Err(e) => status.set_text(&format!("Export failed: {e}")),
             }
@@ -661,9 +686,11 @@ fn format_meta(t: &store::IdentifiedTrack) -> String {
     let when = chrono::DateTime::from_timestamp(t.ts, 0)
         .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_else(|| t.ts.to_string());
+    // AudD returns a definitive match (no 0..1 confidence score), so there's
+    // no meaningful "match %" to show — just the album (when known) + time.
     match &t.album {
-        Some(a) => format!("{a} • {when} • {:.0}% match", t.score * 100.0),
-        None => format!("{when} • {:.0}% match", t.score * 100.0),
+        Some(a) => format!("{a} • {when}"),
+        None => when,
     }
 }
 

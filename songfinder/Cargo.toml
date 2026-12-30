@@ -35,9 +35,8 @@ libadwaita = { version = "0.9", features = ["v1_6"] }
 # Gate spectral features (stage-2 music detection). See research/detection-strategies.md.
 rustfft = "6"
 
-# Persistence: identified tracks (artist/title/album + timestamp). The legacy
-# pending/fingerprint tables from the retired AcoustID backend remain in the
-# schema but are unused. `bundled` compiles SQLite from source — no system dep.
+# Persistence: identified tracks (artist/title/album + timestamp). `bundled`
+# compiles SQLite from source — no system dep.
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 # AudD music-recognition client (blocking HTTP on a dedicated thread;

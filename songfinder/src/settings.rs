@@ -19,10 +19,6 @@ pub fn listening(s: &gio::Settings) -> bool {
     s.boolean("listening")
 }
 
-pub fn set_listening(s: &gio::Settings, on: bool) {
-    s.set_boolean("listening", on).expect("write listening");
-}
-
 pub fn audd_token(s: &gio::Settings) -> String {
     s.string("audd-token").to_string()
 }

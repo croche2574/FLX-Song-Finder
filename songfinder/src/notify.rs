@@ -83,6 +83,18 @@ impl Notifier {
         }
     }
 
+    /// One-off informational notification (e.g. export succeeded) — distinct
+    /// from `warn` (warning icon) and from the persistent now-playing card.
+    pub fn notice(&mut self, body: &str) {
+        let mut n = Notification::new();
+        n.summary("Song Finder")
+            .body(body)
+            .icon("dialog-information-symbolic");
+        if let Err(e) = n.show() {
+            log::warn!("notification failed: {e}");
+        }
+    }
+
     pub fn dismiss(&mut self) {
         if let Some(h) = self.handle.take() {
             h.close();

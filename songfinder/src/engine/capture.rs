@@ -32,22 +32,38 @@
 
 use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 
 pub const CAPTURE_RATE: u32 = 44_100;
 
-/// Handle to a running capture. stop() signals the read loop and joins it
-/// (killing the parec child).
+/// Handle to a running capture. stop() signals the read loop, terminates the
+/// parec child (so a stalled stdout read unblocks), and joins the worker.
 pub struct CaptureHandle {
     quit: Arc<AtomicBool>,
+    /// PID of the parec child (0 until spawned). stop() sends it SIGTERM so a
+    /// blocked stdout.read() returns and the worker thread can exit — without
+    /// this, join() could hang forever if parec stalls without reaching EOF.
+    child_pid: Arc<AtomicU32>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl CaptureHandle {
     pub fn stop(mut self) {
         self.quit.store(true, Ordering::Relaxed);
+        // Terminate parec so a stalled stdout.read() unblocks (the read
+        // returns EOF/error once the child dies), letting the worker reach its
+        // exit so join() can't hang. SIGTERM is graceful; no-op if it already
+        // exited.
+        let pid = self.child_pid.load(Ordering::Relaxed);
+        if pid != 0 {
+            // SAFETY: `pid` is the child we spawned in run_loop; signalling it
+            // with SIGTERM is safe and is exactly what we want here.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -60,15 +76,18 @@ impl CaptureHandle {
 pub fn start_mic(chunk_tx: mpsc::Sender<Vec<i16>>) -> Result<CaptureHandle, String> {
     let quit = Arc::new(AtomicBool::new(false));
     let quit_thread = quit.clone();
+    let child_pid = Arc::new(AtomicU32::new(0));
+    let child_pid_thread = child_pid.clone();
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
     let handle = std::thread::spawn(move || {
-        run_loop(chunk_tx, quit_thread, init_tx);
+        run_loop(chunk_tx, quit_thread, child_pid_thread, init_tx);
     });
 
     match init_rx.recv() {
         Ok(Ok(())) => Ok(CaptureHandle {
             quit,
+            child_pid,
             handle: Some(handle),
         }),
         Ok(Err(e)) => {
@@ -85,6 +104,7 @@ pub fn start_mic(chunk_tx: mpsc::Sender<Vec<i16>>) -> Result<CaptureHandle, Stri
 fn run_loop(
     chunk_tx: mpsc::Sender<Vec<i16>>,
     quit: Arc<AtomicBool>,
+    child_pid: Arc<AtomicU32>,
     init_tx: mpsc::SyncSender<Result<(), String>>,
 ) {
     // Mono S16LE at CAPTURE_RATE; pulse handles resampling (48 kHz source)
@@ -104,6 +124,9 @@ fn run_loop(
             return;
         }
     };
+    // Record the child PID so stop() can terminate it (unblocking a stalled
+    // stdout read) — see CaptureHandle::stop.
+    child_pid.store(child.id(), Ordering::Relaxed);
 
     let mut stdout = match child.stdout.take() {
         Some(s) => s,
@@ -141,6 +164,10 @@ fn run_loop(
     );
 
     // Process the first chunk, then keep reading until quit or EOF.
+    // `carry` holds a trailing odd byte (the first byte of a 16-bit sample
+    // split across two reads) so the next read completes it; dropping it would
+    // desync sample alignment for the rest of the stream.
+    let mut carry: Option<u8> = None;
     let mut buffers = 0u64;
     loop {
         if quit.load(Ordering::Relaxed) {
@@ -162,13 +189,22 @@ fn run_loop(
             }
         };
 
-        // mono S16LE -> Vec<i16> (a read that split a sample drops the odd byte)
-        let samples = n / 2;
-        if samples > 0 {
-            let mut out: Vec<i16> = Vec::with_capacity(samples);
-            for i in 0..samples {
-                out.push(i16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]));
-            }
+        // mono S16LE -> Vec<i16>, completing any carried-over byte first.
+        // (n >= 1 here: the first chunk is >= 1 and Ok(0) breaks above.)
+        let mut out: Vec<i16> = Vec::with_capacity((n + 1) / 2);
+        let mut i = 0usize;
+        if let Some(b) = carry.take() {
+            out.push(i16::from_le_bytes([b, buf[0]]));
+            i = 1;
+        }
+        while i + 1 < n {
+            out.push(i16::from_le_bytes([buf[i], buf[i + 1]]));
+            i += 2;
+        }
+        if i < n {
+            carry = Some(buf[i]);
+        }
+        if !out.is_empty() {
             // Unbounded channel: the gate consumes far faster than 44.1 kHz
             // mono produces, so this cannot grow in practice.
             let _ = chunk_tx.send(out);

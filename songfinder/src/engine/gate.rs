@@ -1,7 +1,7 @@
 //! The music gate — stage 1+2 detection from research/detection-strategies.md.
 //!
 //! Answers "is there music right now?" from tiny per-frame features, so the
-//! expensive identifier (Chromaprint + AcoustID) only runs on events:
+//! expensive identifier (AudD) only runs on events:
 //!
 //!   - per ~23 ms frame: RMS energy + zero-crossing rate (negligible cost);
 //!   - every ~93 ms: 1024-point FFT -> spectral centroid, flux, entropy and
@@ -9,12 +9,13 @@
 //!     SoundSense Mobisys'09: music = sustained structure / low entropy);
 //!   - hysteresis state machine (Waiting <-> Tracking) with:
 //!       * onset capture: silence gap >= silence_gap_secs then music
-//!         confirmed for onset_confirm_secs => TrackStart (the estimated
-//!         track START — what AcoustID requires, see
-//!         research/acoustid-api.md);
+//!         confirmed for onset_confirm_secs => TrackStart (a genuine new
+//!         track after silence — clips from the estimated start, though
+//!         AudD identifies from anywhere in a track);
 //!       * song-change detection: sustained chroma divergence across the
-//!         Tracking state => TrackChanged with a rewind to the change
-//!         point (no extra recording — the gate's own features feed it);
+//!         Tracking state => TrackChanged (rewinds to the change point).
+//!         Misfires on this quiet mic, so change queries use an adaptive
+//!         back-off (engine::ChangeBackoff);
 //!       * mic kill-switch suspicion: N seconds of pure digital silence.
 //!
 //! All thresholds here are HEURISTIC STARTING POINTS to be tuned on-device;
@@ -33,12 +34,12 @@ pub const FRAME: usize = 1024;
 const SPECTRUM_EVERY: usize = 4;
 
 /// Software gain applied to the gate's FEATURE domain only (not the ring /
-/// fingerprint). This FLX1's mic path is ~10x quieter than a typical phone
+/// clip). This FLX1's mic path is ~10x quieter than a typical phone
 /// mic — ALSA capture volume and pulse source are both maxed, yet loud music
 /// pressed against the mic only reaches RMS ~0.06 (peak 0.0626 measured). The
 /// gain brings the signal into the range the thresholds expect. The ring (and
-/// therefore the fingerprint handed to AcoustID) stays at the original level,
-/// so identification matches cleanly. f32 feature domain => no clipping.
+/// therefore the WAV clip handed to AudD) stays at the original level — AudD
+/// identifies the quiet mic clip cleanly. f32 feature domain => no clipping.
 const FEATURE_GAIN: f32 = 20.0;
 
 #[derive(Debug, Clone)]
@@ -87,7 +88,6 @@ impl GateConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GateAction {
-    Nothing,
     /// Audio resumed after a digital-silence stretch (clears the mic
     /// kill-switch suspicion).
     AudioResumed,
@@ -222,7 +222,7 @@ impl Gate {
             self.written += 1;
 
             // Gain applies to the feature domain only; the ring keeps the
-            // original samples (clean fingerprint for AcoustID).
+            // original samples (the clip sent to AudD is unamplified).
             self.frame.push(s as f32 / 32768.0 * FEATURE_GAIN);
             if self.frame.len() == FRAME {
                 let frame = std::mem::take(&mut self.frame);
@@ -270,9 +270,6 @@ impl Gate {
         }
 
         // --- stage 2: spectral features every ~93 ms ---
-        let mut entropy = 1.0f32;
-        let mut flux = 1.0f32;
-        let mut centroid = 0.0f32;
         self.spectrum_counter += 1;
         if self.spectrum_counter >= SPECTRUM_EVERY {
             self.spectrum_counter = 0;
@@ -298,7 +295,7 @@ impl Gate {
                 }
 
                 // spectral centroid (Hz)
-                centroid = mags
+                let centroid = mags
                     .iter()
                     .enumerate()
                     .fold(0.0f32, |acc, (k, m)| {
@@ -307,7 +304,7 @@ impl Gate {
                 self.last_centroid = centroid;
 
                 // spectral flux (L1 distance between normalized spectra)
-                flux = match &self.prev_mags {
+                let flux = match &self.prev_mags {
                     Some(prev) if prev.len() == mags.len() => {
                         prev.iter().zip(mags.iter()).map(|(a, b)| (a - b).abs()).sum()
                     }
@@ -317,7 +314,7 @@ impl Gate {
                 self.prev_mags = Some(mags.clone());
 
                 // normalized spectral entropy (music: structured => lower)
-                entropy = mags
+                let entropy = mags
                     .iter()
                     .filter(|m| **m > 1e-9)
                     .fold(0.0f32, |acc, m| acc - m * m.log2())
@@ -402,17 +399,17 @@ impl Gate {
                     let start_abs = self.written.saturating_sub(rewind as u64);
                     self.change_run = 0.0;
                     self.chroma_prev = None;
-                    log::info!("gate: TrackChanged (start_abs={start_abs})");
+                    log::debug!("gate: TrackChanged (start_abs={start_abs})");
                     actions.push(GateAction::TrackChanged { start_abs });
                 }
             }
         }
 
-        // Periodic diagnostic (~1/s): mic level vs the gate thresholds, so
-        // sensitivity can be tuned against real on-device numbers.
+        // Periodic diagnostic (~1/s, debug-level): mic level vs the gate
+        // thresholds, for tuning sensitivity against real on-device numbers.
         self.frame_idx += 1;
         if self.frame_idx % 43 == 0 {
-            log::info!(
+            log::debug!(
                 "gate: rms={rms:.4} score={score:.3} music_run={:.2}s state={:?} structure={structure:.2} ent={:.3} flux={:.3} cen={:.0} zcr={:.3}",
                 self.music_run,
                 self.state,
@@ -443,11 +440,11 @@ impl Gate {
         if let Some(prev) = self.chroma_prev {
             if self.state == State::Tracking {
                 let sim: f32 = prev.iter().zip(vec.iter()).map(|(a, b)| a * b).sum();
-                // Diagnostic: real chroma-similarity values so the song-change
-                // threshold (sim<0.5) can be tuned against on-device data
-                // instead of guesswork — it is misfiring ~every 10s on
-                // continuous music.
-                log::info!(
+                // Diagnostic (debug-level): real chroma-similarity values for
+                // tuning the song-change threshold. The detector misfires on
+                // continuous music on this mic — which is exactly why the
+                // AudD query back-off (engine::ChangeBackoff) exists.
+                log::debug!(
                     "gate: chroma sim={sim:.3} change_run={:.1}s",
                     self.change_run
                 );
