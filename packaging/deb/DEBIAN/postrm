@@ -1,8 +1,19 @@
 #!/bin/sh
-# postrm for the song-finder .deb — refresh the shared caches after the
-# package files are removed/upgraded so no stale schema/icon/desktop entry
-# lingers. Never fails the operation.
+# postrm for the song-finder .deb.
+#
+# Always: refresh the shared caches after the package files are
+# removed/upgraded so no stale schema/icon/desktop entry lingers.
+#
+# On a real removal (remove/disappear — NOT upgrade): also stop the running
+# app and drop the quick-settings tile from the user's enabled-plugins list,
+# so `apt remove` leaves nothing behind but the user's own data (the
+# identified-tracks DB and the AudD token in dconf, which we never touch).
+#
+# Never fails the operation.
 
+PLUGIN_ID=song-finder-quick-setting
+
+# ---- 1. Refresh shared caches (every remove/upgrade path) ----------------
 case "$1" in
     remove|upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
         if command -v glib-compile-schemas >/dev/null 2>&1; then
@@ -13,6 +24,43 @@ case "$1" in
         fi
         if command -v update-desktop-database >/dev/null 2>&1; then
             update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
+
+# ---- 2. Full cleanup on a real removal (not on upgrade) ------------------
+case "$1" in
+    remove|disappear)
+        if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+            uid=$(id -u "$SUDO_USER" 2>/dev/null || echo "")
+            if [ -n "$uid" ]; then
+                # Stop the running app (best-effort). The binary is already
+                # gone; this just ends the live process so it does not keep
+                # recognizing / notifying until the next logout. SIGTERM lets
+                # a GApplication exit cleanly; no SIGKILL escalation.
+                pkill -u "$uid" -x song-finder 2>/dev/null || true
+            fi
+            if [ -n "$uid" ] && [ -d "/run/user/$uid" ]; then
+                rt="/run/user/$uid"
+                run_as_user() {
+                    sudo -u "$SUDO_USER" env XDG_RUNTIME_DIR="$rt" \
+                        DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus" "$@"
+                }
+                # Drop the tile from the enabled-plugins list. The list is a
+                # gsettings array literal like ['a', 'b', 'song-finder-...'].
+                # Strip the entry plus whichever adjacent comma it had. If the
+                # result is unchanged (unexpected format) we write nothing, so
+                # a parse miss can never corrupt the user's other tiles.
+                if cur=$(run_as_user gsettings get sm.puri.phosh.plugins quick-settings 2>/dev/null); then
+                    new=$(printf '%s' "$cur" | sed \
+                        -e "s/, *'$PLUGIN_ID'//g" \
+                        -e "s/'$PLUGIN_ID', *//g" \
+                        -e "s/'$PLUGIN_ID'//g")
+                    if [ "$new" != "$cur" ]; then
+                        run_as_user gsettings set sm.puri.phosh.plugins quick-settings "$new" 2>/dev/null || true
+                    fi
+                fi
+            fi
         fi
         ;;
 esac
