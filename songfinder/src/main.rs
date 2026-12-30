@@ -38,8 +38,11 @@ mod settings;
 mod store;
 
 fn main() {
+    // Default to `info`: the gate's per-frame diagnostics and throttle traces
+    // are debug-level and would otherwise flood the log during normal background
+    // operation. Run with RUST_LOG=song_finder=debug for the verbose trace.
     env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info,song_finder=debug"),
+        env_logger::Env::default().default_filter_or("info"),
     )
     .init();
 
